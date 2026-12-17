@@ -1,4 +1,4 @@
-﻿// Fake AnkiConnect (8765), fake Claude API (8766) and a static server for www (8000) for testing without Anki.
+// Fake AnkiConnect (8765), fake Claude API (8766) and a static server for www (8000) for testing without Anki.
 const http = require('http'), fs = require('fs'), path = require('path');
 const seed = JSON.parse(fs.readFileSync(path.join(__dirname, 'seed.json'), 'utf8'));
 const aiMap = JSON.parse(fs.readFileSync(path.join(__dirname, 'mock_ai.json'), 'utf8'));
