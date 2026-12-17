@@ -11,12 +11,15 @@ export class Anki {
   version() { return this.call('version'); }
   find(query) { return this.call('findNotes', { query }); }
   async info(ids) { return this.call('notesInfo', { notes: ids }); }
+  cardsInfo(cards) { return this.call('cardsInfo', { cards }); }
   modelNames() { return this.call('modelNames'); }
   createDeck(deck) { return this.call('createDeck', { deck }); }
   addNote(note) { return this.call('addNote', { note }); }
   addTags(ids, tags) { return this.call('addTags', { notes: ids, tags }); }
+  removeTags(ids, tags) { return this.call('removeTags', { notes: ids, tags }); }
   changeDeck(cards, deck) { return this.call('changeDeck', { cards, deck }); }
   suspend(cards) { return this.call('suspend', { cards }); }
+  unsuspend(cards) { return this.call('unsuspend', { cards }); }
   deleteNotes(ids) { return this.call('deleteNotes', { notes: ids }); }
   storeMedia(filename, base64) { return this.call('storeMediaFile', { filename, data: base64 }); }
 

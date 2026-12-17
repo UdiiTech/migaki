@@ -1,38 +1,38 @@
-{
-  "name": "migaki",
-  "version": "0.1.0",
-  "description": "Cleans Yomitan-mined Anki cards into tidy N3 vocab cards with AI",
-  "main": "electron/main.js",
-  "scripts": {
-    "build:web": "esbuild src/main.js --bundle --format=iife --minify --outfile=www/app.js",
-    "test:mock": "node test/mock.js",
-    "electron": "npm run build:web && electron .",
-    "dist:win": "npm run build:web && electron-builder --win portable --publish never",
-    "android:sync": "npm run build:web && cap sync android"
-  },
-  "devDependencies": {
-    "@capacitor/cli": "^6.1.0",
-    "electron": "^33.0.0",
-    "electron-builder": "^25.0.0",
-    "esbuild": "^0.24.2"
-  },
-  "dependencies": {
-    "@capacitor/android": "^6.1.0",
-    "@capacitor/core": "^6.1.0"
-  },
-  "build": {
-    "appId": "com.udiitech.migaki",
-    "productName": "Migaki",
-    "files": [
-      "www/**",
-      "electron/**",
-      "package.json"
-    ],
-    "win": {
-      "target": "portable"
-    },
-    "directories": {
-      "output": "dist"
-    }
-  }
+﻿{
+    "name":  "migaki",
+    "version":  "0.2.0",
+    "description":  "Cleans Yomitan-mined Anki cards into tidy vocabulary cards with AI",
+    "main":  "electron/main.js",
+    "scripts":  {
+                    "build:web":  "esbuild src/main.js --bundle --format=iife --minify --outfile=www/app.js",
+                    "test:mock":  "node test/mock.js",
+                    "electron":  "npm run build:web \u0026\u0026 electron .",
+                    "dist:win":  "npm run build:web \u0026\u0026 electron-builder --win portable --publish never",
+                    "android:sync":  "npm run build:web \u0026\u0026 cap sync android"
+                },
+    "devDependencies":  {
+                            "@capacitor/cli":  "^6.1.0",
+                            "electron":  "^33.0.0",
+                            "electron-builder":  "^25.0.0",
+                            "esbuild":  "^0.24.2"
+                        },
+    "dependencies":  {
+                         "@capacitor/android":  "^6.1.0",
+                         "@capacitor/core":  "^6.1.0"
+                     },
+    "build":  {
+                  "appId":  "com.udiitech.migaki",
+                  "productName":  "Migaki",
+                  "files":  [
+                                "www/**",
+                                "electron/**",
+                                "package.json"
+                            ],
+                  "win":  {
+                              "target":  "portable"
+                          },
+                  "directories":  {
+                                      "output":  "dist"
+                                  }
+              }
 }

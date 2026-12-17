@@ -1,614 +1,329 @@
-(() => {
-  // src/http.js
-  var parse = (t) => {
-    try {
-      return JSON.parse(t);
-    } catch {
-      return null;
-    }
-  };
-  async function post(url, body, headers = {}) {
-    const h = { "Content-Type": "application/json", ...headers };
-    const cap = window.Capacitor;
-    if (cap?.isNativePlatform?.() && cap.Plugins?.CapacitorHttp) {
-      const r2 = await cap.Plugins.CapacitorHttp.post({ url, headers: h, data: body });
-      return { status: r2.status, json: typeof r2.data === "string" ? parse(r2.data) : r2.data };
-    }
-    if (window.native?.post) return window.native.post(url, h, body);
-    const r = await fetch(url, { method: "POST", headers: h, body: JSON.stringify(body) });
-    return { status: r.status, json: parse(await r.text()) };
-  }
-
-  // src/anki.js
-  var Anki = class {
-    constructor(url) {
-      this.url = url;
-    }
-    async call(action, params = {}) {
-      const { json } = await post(this.url, { action, version: 6, params });
-      if (!json) throw new Error("No answer from AnkiConnect");
-      if (json.error) throw new Error(json.error);
-      return json.result;
-    }
-    version() {
-      return this.call("version");
-    }
-    find(query) {
-      return this.call("findNotes", { query });
-    }
-    async info(ids) {
-      return this.call("notesInfo", { notes: ids });
-    }
-    modelNames() {
-      return this.call("modelNames");
-    }
-    createDeck(deck) {
-      return this.call("createDeck", { deck });
-    }
-    addNote(note) {
-      return this.call("addNote", { note });
-    }
-    addTags(ids, tags) {
-      return this.call("addTags", { notes: ids, tags });
-    }
-    changeDeck(cards, deck) {
-      return this.call("changeDeck", { cards, deck });
-    }
-    suspend(cards) {
-      return this.call("suspend", { cards });
-    }
-    deleteNotes(ids) {
-      return this.call("deleteNotes", { notes: ids });
-    }
-    storeMedia(filename, base64) {
-      return this.call("storeMediaFile", { filename, data: base64 });
-    }
-    /** Create the card type if missing; otherwise refresh its look so updates reach old cards too. */
-    async ensureModel({ name, fields, css, templateName, front, back }) {
-      const names = await this.modelNames();
-      if (!names.includes(name)) {
-        await this.call("createModel", {
-          modelName: name,
-          inOrderFields: fields,
-          css,
-          isCloze: false,
-          cardTemplates: [{ Name: templateName, Front: front, Back: back }]
-        });
-      } else {
-        await this.call("updateModelTemplates", { model: { name, templates: { [templateName]: { Front: front, Back: back } } } });
-        await this.call("updateModelStyling", { model: { name, css } });
-      }
-    }
-  };
-
-  // src/yomitan.js
-  var textOf = (html) => new DOMParser().parseFromString(html, "text/html").body.textContent.replace(/\s+/g, " ").trim();
-  var KANA_ONLY = /^[\u3040-\u30ffー・\s]+$/;
-  function parseGlossary(html) {
-    const doc = new DOMParser().parseFromString(html, "text/html");
-    let headword = "";
-    const hr = doc.querySelector('tr[data-sc-content="forms-header-row"]');
-    if (hr) {
-      const th = hr.querySelectorAll("th")[1];
-      if (th) headword = th.textContent.trim();
-    }
-    const dictionaries = [];
-    doc.querySelectorAll("li[data-dictionary]").forEach((li) => {
-      const lines = [];
-      li.querySelectorAll('[data-sc-content="sense-group"]').forEach((g) => {
-        const pos = [...g.querySelectorAll('[data-sc-content="part-of-speech-info"]')].map((x) => x.textContent.trim()).join(", ");
-        g.querySelectorAll('ul[data-sc-content="glossary"]').forEach((ul) => {
-          const gl = [...ul.children].map((x) => x.textContent.trim()).filter(Boolean).join("; ");
-          if (gl) lines.push((pos ? `[${pos}] ` : "") + gl);
-        });
-      });
-      if (!lines.length) {
-        const c = li.cloneNode(true);
-        c.querySelectorAll('[data-sc-content="example-sentence"],[data-sc-content="attribution"],[data-sc-content="forms"]').forEach((x) => x.remove());
-        const t = c.textContent.replace(/\s+/g, " ").trim();
-        if (t) lines.push(t.slice(0, 300));
-      }
-      if (lines.length) dictionaries.push({ name: (li.getAttribute("data-dictionary") || "").replace(/\s*\[.*\]$/, ""), senses: lines.slice(0, 6) });
-    });
-    return { headword, dictionaries: dictionaries.slice(0, 3) };
-  }
-  function readYomitanNote(info) {
-    const fields = Object.entries(info.fields).map(([name, f]) => ({ name, html: f.value || "", order: f.order })).sort((a, b) => a.order - b.order);
-    const rawSize = fields.reduce((n, f) => n + f.html.length, 0);
-    const glossaryField = fields.find((f) => /yomitan-glossary|data-sc-content|data-dictionary/.test(f.html));
-    const rest = fields.filter((f) => f !== glossaryField && f.html.trim());
-    const reading = rest.find((f) => {
-      const t = textOf(f.html);
-      return KANA_ONLY.test(t) && t.length <= 30;
-    });
-    const others = rest.filter((f) => f !== reading);
-    let sentence = "", bold = "", expression = "";
-    for (const f of others) {
-      const t = textOf(f.html);
-      const looksLikeSentence = t.length > 12 || /[。！？、]/.test(t);
-      if (looksLikeSentence && t.length > sentence.length) {
-        sentence = t;
-        const m = f.html.match(/<b>(.*?)<\/b>/);
-        bold = m ? textOf(m[1]) : "";
-      } else if (!looksLikeSentence && !expression) expression = t;
-    }
-    const g = glossaryField ? parseGlossary(glossaryField.html) : { headword: "", dictionaries: [] };
-    return {
-      noteId: info.noteId,
-      cards: info.cards,
-      rawSize,
-      evidence: {
-        expression: expression || bold || "",
-        dictionaryHeadword: g.headword,
-        reading: reading ? textOf(reading.html) : "",
-        sourceSentence: sentence,
-        wordInSentence: bold,
-        dictionaries: g.dictionaries
-      }
-    };
-  }
-
-  // src/util.js
-  var KANJI = /[\u4e00-\u9fff々〆]/;
-  var KANJI_RUN = "[\\u4e00-\\u9fff\u3005\u3006]+";
-  var k2h = (s) => s.replace(/[\u30a1-\u30f6]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 96));
-  var esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
-  function alignRuby(surface, reading) {
-    if (!KANJI.test(surface)) return esc(surface);
-    const runs = surface.match(/[\u4e00-\u9fff々〆]+|[^\u4e00-\u9fff々〆]+/g) || [];
-    const pat = runs.map((r) => KANJI.test(r[0]) ? "(.+?)" : k2h(r).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("");
-    const m = new RegExp("^" + pat + "$").exec(k2h(reading));
-    if (!m) return `<ruby>${esc(surface)}<rt>${esc(k2h(reading))}</rt></ruby>`;
-    let i = 1;
-    return runs.map((r) => KANJI.test(r[0]) ? `<ruby>${esc(r)}<rt>${esc(m[i++])}</rt></ruby>` : esc(r)).join("");
-  }
-  function bracketToRuby(text) {
-    const html = esc(text).replace(new RegExp(" ?(" + KANJI_RUN + ")\\[([^\\]]+)\\]", "g"), "<ruby>$1<rt>$2</rt></ruby>");
-    return toggleBold(html);
-  }
-  function bracketToPlainHtml(text) {
-    return toggleBold(esc(text.replace(new RegExp(" ?(" + KANJI_RUN + ")\\[[^\\]]+\\]", "g"), "$1")));
-  }
-  function bracketToText(text) {
-    return text.replace(/\*\*/g, "").replace(new RegExp(" ?(" + KANJI_RUN + ")\\[[^\\]]+\\]", "g"), "$1");
-  }
-  function toggleBold(html) {
-    let open = false;
-    return html.replace(/\*\*/g, () => (open = !open) ? '<b class="hl">' : "</b>");
-  }
-  function missingFurigana(text) {
-    const rest = text.replace(new RegExp(KANJI_RUN + "\\[[^\\]]+\\]", "g"), "");
-    return [...new Set(rest.match(new RegExp(KANJI_RUN, "g")) || [])];
-  }
-
-  // src/ai.js
-  var POS_LIST = [
-    "Noun",
-    "Verb \xB7 Godan",
-    "Verb \xB7 Ichidan",
-    "Verb \xB7 Irregular",
-    "i-Adjective",
-    "na-Adjective",
-    "no-Adjective",
-    "Adverb",
-    "Expression",
-    "Grammar",
-    "Particle",
-    "Conjunction",
-    "Interjection",
-    "Suffix",
-    "Prefix",
-    "Counter"
-  ];
-  var SYSTEM = `You turn a raw Yomitan Anki card into one clean vocabulary card for a Japanese learner at about JLPT N4-N3.
-You receive what Yomitan captured: the sentence from a novel, the word, and dictionary entries. Keep only the main word and its meaning, and write ONE new example sentence yourself.
+(()=>{var Ee=e=>{try{return JSON.parse(e)}catch{return null}};async function E(e,t,n={}){let i={"Content-Type":"application/json",...n},o=window.Capacitor;if(o?.isNativePlatform?.()&&o.Plugins?.CapacitorHttp){let r=await o.Plugins.CapacitorHttp.post({url:e,headers:i,data:t});return{status:r.status,json:typeof r.data=="string"?Ee(r.data):r.data}}if(window.native?.post)return window.native.post(e,i,t);let s=await fetch(e,{method:"POST",headers:i,body:JSON.stringify(t)});return{status:s.status,json:Ee(await s.text())}}var U=class{constructor(t){this.url=t}async call(t,n={}){let{json:i}=await E(this.url,{action:t,version:6,params:n});if(!i)throw new Error("No answer from AnkiConnect");if(i.error)throw new Error(i.error);return i.result}version(){return this.call("version")}find(t){return this.call("findNotes",{query:t})}async info(t){return this.call("notesInfo",{notes:t})}cardsInfo(t){return this.call("cardsInfo",{cards:t})}modelNames(){return this.call("modelNames")}createDeck(t){return this.call("createDeck",{deck:t})}addNote(t){return this.call("addNote",{note:t})}addTags(t,n){return this.call("addTags",{notes:t,tags:n})}removeTags(t,n){return this.call("removeTags",{notes:t,tags:n})}changeDeck(t,n){return this.call("changeDeck",{cards:t,deck:n})}suspend(t){return this.call("suspend",{cards:t})}unsuspend(t){return this.call("unsuspend",{cards:t})}deleteNotes(t){return this.call("deleteNotes",{notes:t})}storeMedia(t,n){return this.call("storeMediaFile",{filename:t,data:n})}async ensureModel({name:t,fields:n,css:i,templateName:o,front:s,back:r}){(await this.modelNames()).includes(t)?(await this.call("updateModelTemplates",{model:{name:t,templates:{[o]:{Front:s,Back:r}}}}),await this.call("updateModelStyling",{model:{name:t,css:i}})):await this.call("createModel",{modelName:t,inOrderFields:n,css:i,isCloze:!1,cardTemplates:[{Name:o,Front:s,Back:r}]})}};var ae=e=>new DOMParser().parseFromString(e,"text/html").body.textContent.replace(/\s+/g," ").trim(),Le=/^[\u3040-\u30ffー・\s]+$/;function pt(e){let t=new DOMParser().parseFromString(e,"text/html"),n="",i=t.querySelector('tr[data-sc-content="forms-header-row"]');if(i){let s=i.querySelectorAll("th")[1];s&&(n=s.textContent.trim())}t.querySelectorAll('[data-sc-content="example-sentence"],[data-sc-content="attribution"],[data-sc-content="forms"],[data-sc-content="extra-info"]').forEach(s=>s.remove());let o=[];return t.querySelectorAll("li[data-dictionary]").forEach(s=>{let r=[];if(s.querySelectorAll('[data-sc-content="sense-group"]').forEach(c=>{let d=[...c.querySelectorAll('[data-sc-content="part-of-speech-info"]')].map(m=>m.textContent.trim()).join(", ");c.querySelectorAll('ul[data-sc-content="glossary"]').forEach(m=>{let f=[...m.children].map(g=>g.textContent.trim()).filter(Boolean).join("; ");f&&r.push((d?`[${d}] `:"")+f)})}),!r.length){let d=s.cloneNode(!0).textContent.replace(/\s+/g," ").trim();d&&r.push(d.slice(0,300))}r.length&&o.push(...r.slice(0,4))}),{headword:n,meanings:[...new Set(o)].slice(0,8)}}function ie(e){let t=Object.entries(e.fields).map(([f,g])=>({name:f,html:g.value||"",order:g.order})).sort((f,g)=>f.order-g.order),n=t.reduce((f,g)=>f+g.html.length,0),i=t.find(f=>/yomitan-glossary|data-sc-content|data-dictionary/.test(f.html)),o=t.filter(f=>f!==i&&f.html.trim()),s=o.find(f=>{let g=ae(f.html);return Le.test(g)&&g.length<=30}),r=o.filter(f=>f!==s).map(f=>ae(f.html)).filter(Boolean),c=i?pt(i.html):{headword:"",meanings:[]},d=s?ae(s.html):"",m=c.headword||r.find(f=>!Le.test(f))||r[r.length-1]||d;return{noteId:e.noteId,cards:e.cards,rawSize:n,evidence:{word:m||d||"",reading:d,meaning:c.meanings}}}var j=/[\u4e00-\u9fff々〆]/,P="[\\u4e00-\\u9fff\u3005\u3006]+",oe=e=>e.replace(/[\u30a1-\u30f6]/g,t=>String.fromCharCode(t.charCodeAt(0)-96)),p=e=>String(e).replace(/[&<>"]/g,t=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"})[t]);function Re(e,t){if(!j.test(e))return p(e);let n=e.match(/[\u4e00-\u9fff々〆]+|[^\u4e00-\u9fff々〆]+/g)||[],i=n.map(r=>j.test(r[0])?"(.+?)":oe(r).replace(/[.*+?^${}()|[\]\\]/g,"\\$&")).join(""),o=new RegExp("^"+i+"$").exec(oe(t));if(!o)return`<ruby>${p(e)}<rt>${p(oe(t))}</rt></ruby>`;let s=1;return n.map(r=>j.test(r[0])?`<ruby>${p(r)}<rt>${p(o[s++])}</rt></ruby>`:p(r)).join("")}function Be(e){let t=p(e).replace(new RegExp(" ?("+P+")\\[([^\\]]+)\\]","g"),"<ruby>$1<rt>$2</rt></ruby>");return De(t)}function je(e){return De(p(e.replace(new RegExp(" ?("+P+")\\[[^\\]]+\\]","g"),"$1")))}function Pe(e){return e.replace(/\*\*/g,"").replace(new RegExp(" ?("+P+")\\[[^\\]]+\\]","g"),"$1")}function De(e){let t=!1;return e.replace(/\*\*/g,()=>(t=!t)?'<b class="hl">':"</b>")}function Oe(e){let t=e.replace(new RegExp(P+"\\[[^\\]]+\\]","g"),"");return[...new Set(t.match(new RegExp(P,"g"))||[])]}var x={ankiUrl:"http://127.0.0.1:8765",apiKey:"",apiBase:"https://api.anthropic.com",sourceType:"yomitan sentence minned cards",startedAt:0,cleanScope:"new",scopeDays:7,scopeDeck:"",scopeTag:"",levelMode:"N3",levelCustom:"",cardTypeName:"Migaki Vocab",chipText:"",deck:"LN Vocab",afterClean:"archive",archiveDeck:"LN Raw",meaningLanguage:"English",maxSenses:2,sentenceLength:"medium",sentenceCount:1,furiganaMode:"all",imageType:"emoji",imageStyle:"",tags:"migaki",frontWord:!0,frontReading:!1,frontPos:!1,frontMeaning:!1,frontSentence:!1,frontTranslation:!1,frontImage:!1,frontAudio:!1,backWord:!0,backReading:!0,backPos:!0,backMeaning:!0,backSentence:!0,backTranslation:!0,backImage:!0,backAudio:!0,cardTheme:"indigo",lightBg:"#fff7ed",lightBg2:"#e0f2fe",lightCard:"#ffffff",lightText:"#2b2d42",lightAccent:"#6366f1",lightMeaning:"#be185d",lightSentence:"#1e1b4b",nightBg:"#0f1020",nightBg2:"#0b1b2b",nightCard:"#1b1d33",nightText:"#e5e7f5",nightAccent:"#818cf8",nightMeaning:"#f9a8d4",nightSentence:"#f1f5f9",fontBody:"sans",fontWord:"serif",fontBodyCustom:"",fontWordCustom:"",wordSize:46,meaningSize:21,sentenceSize:24,cornerRadius:26,shadow:!0,highlightStyle:"marker",furiganaSize:50,furiganaColorLight:"#7c3aed",furiganaColorNight:"#c4b5fd",model:"claude-sonnet-5-5",customModel:"",temperature:.4,systemPrompt:"",extraInstructions:"",retries:1,batchLimit:20,showEstimate:!0,audioWord:"anki",audioSentence:"anki",googleKey:"",googleVoice:"ja-JP-Neural2-B",googleSpeed:1,auto:!1,autoInterval:20,runOnStartup:!1,minimizeToTray:!1,notifications:!0,reviewMode:!1,dryRun:!1,theme:"system",sidebarWidth:224,previewWidth:380},D={indigo:{label:"Indigo (original)",light:{bg:"#fff7ed",bg2:"#e0f2fe",card:"#ffffff",text:"#2b2d42",accent:"#6366f1",accent2:"#8b5cf6",meaning:"#be185d",sentence:"#1e1b4b",posBg:"#ccfbf1",posText:"#0f766e",trans:"#64748b",hl:"#e11d48",hlBg:"#fecdd3",rule:"#c7d2fe"},night:{bg:"#0f1020",bg2:"#0b1b2b",card:"#1b1d33",text:"#e5e7f5",accent:"#818cf8",accent2:"#8b5cf6",meaning:"#f9a8d4",sentence:"#f1f5f9",posBg:"#134e4a",posText:"#99f6e4",trans:"#94a3b8",hl:"#fda4af",hlBg:"rgba(244,63,94,.35)",rule:"#4338ca"}},paper:{label:"Paper",light:{bg:"#f5f0e6",bg2:"#ede4d3",card:"#fffdf8",text:"#2f2a22",accent:"#8a5a2b",accent2:"#b07a45",meaning:"#8a2c2c",sentence:"#2f2a22",posBg:"#eee2cf",posText:"#6b4a22",trans:"#6b6357",hl:"#b45309",hlBg:"#fde68a",rule:"#d9c9ae"},night:{bg:"#181612",bg2:"#12100d",card:"#24211c",text:"#efe9dc",accent:"#d5a46a",accent2:"#b4854f",meaning:"#f0a8a8",sentence:"#efe9dc",posBg:"#3a3125",posText:"#e7c79a",trans:"#b3a89a",hl:"#fbbf24",hlBg:"rgba(251,191,36,.22)",rule:"#4a3f30"}},sakura:{label:"Sakura",light:{bg:"#fff1f5",bg2:"#ffe4ef",card:"#ffffff",text:"#3b2533",accent:"#db2777",accent2:"#f472b6",meaning:"#9d174d",sentence:"#3b2533",posBg:"#fce7f3",posText:"#9d174d",trans:"#7a5b6b",hl:"#be123c",hlBg:"#fecdd3",rule:"#fbcfe8"},night:{bg:"#1a0f1a",bg2:"#120b17",card:"#271a2b",text:"#f7e8f2",accent:"#f472b6",accent2:"#db2777",meaning:"#f9a8d4",sentence:"#f7e8f2",posBg:"#4a1d3b",posText:"#fbcfe8",trans:"#c4a5ba",hl:"#fda4af",hlBg:"rgba(244,63,94,.3)",rule:"#5c2a4d"}},mint:{label:"Mint",light:{bg:"#ecfdf5",bg2:"#e0f2fe",card:"#ffffff",text:"#1f2e2b",accent:"#0d9488",accent2:"#22c55e",meaning:"#0f766e",sentence:"#16302c",posBg:"#d1fae5",posText:"#065f46",trans:"#55706b",hl:"#0e7490",hlBg:"#a5f3fc",rule:"#a7f3d0"},night:{bg:"#071a18",bg2:"#0a1620",card:"#122a28",text:"#e2f5f0",accent:"#2dd4bf",accent2:"#34d399",meaning:"#6ee7b7",sentence:"#e2f5f0",posBg:"#134e4a",posText:"#99f6e4",trans:"#9bbdb6",hl:"#67e8f9",hlBg:"rgba(34,211,238,.22)",rule:"#1f4a45"}},midnight:{label:"Midnight",light:{bg:"#eef2ff",bg2:"#e0e7ff",card:"#ffffff",text:"#1e1b4b",accent:"#4f46e5",accent2:"#7c3aed",meaning:"#7c3aed",sentence:"#1e1b4b",posBg:"#e0e7ff",posText:"#3730a3",trans:"#5b6180",hl:"#6d28d9",hlBg:"#ddd6fe",rule:"#c7d2fe"},night:{bg:"#050816",bg2:"#0b1026",card:"#111827",text:"#e0e7ff",accent:"#818cf8",accent2:"#a78bfa",meaning:"#c4b5fd",sentence:"#e0e7ff",posBg:"#312e81",posText:"#c7d2fe",trans:"#94a3b8",hl:"#a5b4fc",hlBg:"rgba(129,140,248,.28)",rule:"#312e81"}},plain:{label:"Plain",light:{bg:"#ffffff",bg2:"#f8fafc",card:"#ffffff",text:"#111827",accent:"#111827",accent2:"#374151",meaning:"#111827",sentence:"#111827",posBg:"#f3f4f6",posText:"#374151",trans:"#6b7280",hl:"#111827",hlBg:"#e5e7eb",rule:"#e5e7eb"},night:{bg:"#101010",bg2:"#171717",card:"#1c1c1c",text:"#f3f4f6",accent:"#f3f4f6",accent2:"#d1d5db",meaning:"#f3f4f6",sentence:"#f3f4f6",posBg:"#2b2b2b",posText:"#d1d5db",trans:"#a3a3a3",hl:"#f3f4f6",hlBg:"#3f3f46",rule:"#3f3f46"}},custom:{label:"Custom colours",light:null,night:null}};function se(e,t){let n=D[e.cardTheme]||D.indigo;if(n.light)return t?n.night:n.light;let i=t?"night":"light";return t?{bg:e.nightBg,bg2:e.nightBg2,card:e.nightCard,text:e.nightText,accent:e.nightAccent,accent2:e.nightAccent,meaning:e.nightMeaning,sentence:e.nightSentence,posBg:e.nightCard,posText:e.nightAccent,trans:"#94a3b8",hl:e.nightMeaning,hlBg:"rgba(129,140,248,.28)",rule:e.nightAccent}:{bg:e.lightBg,bg2:e.lightBg2,card:e.lightCard,text:e.lightText,accent:e.lightAccent,accent2:e.lightAccent,meaning:e.lightMeaning,sentence:e.lightSentence,posBg:e.lightBg,posText:e.lightAccent,trans:"#64748b",hl:e.lightMeaning,hlBg:e.lightBg2,rule:e.lightAccent}}function K(e){return e.levelMode==="custom"?e.levelCustom||"custom level":e.levelMode}function re(e){return e.model==="custom"?e.customModel||"claude-sonnet-5-5":e.model}function We(e){let t=String(e||"").split(/[,\s]+/).map(n=>n.trim()).filter(Boolean);return t.length?t:["migaki"]}var de=["Noun","Verb \xB7 Godan","Verb \xB7 Ichidan","Verb \xB7 Irregular","i-Adjective","na-Adjective","no-Adjective","Adverb","Expression","Grammar","Particle","Conjunction","Interjection","Suffix","Prefix","Counter"],le=`You turn a raw Yomitan vocabulary note into one clean Japanese vocabulary card for a learner at {level} level.
+You receive ONLY the word and its dictionary meaning. Keep only the main word and its meaning, and write new example sentence(s) yourself.
 
 Rules:
-- word: dictionary form of the main word. Use kanji when the word is normally written with kanji, otherwise kana. Remove brackets such as \u3008\u3009 and never use rare or obsolete kanji (write \u9CF4\u304F, not \u557C\u304F). If the captured word is a fragment or grammar pattern, keep it as a pattern (for example \u304F\u305B\u306B).
+- word: dictionary form of the main word. Use kanji when the word is normally written with kanji, otherwise kana. Remove brackets such as \u3008\u3009 and never use rare or obsolete kanji (write \u9CF4\u304F, not \u557C\u304F). If the word is a fragment or grammar pattern, keep it as a pattern (for example \u304F\u305B\u306B).
 - reading: the whole word in hiragana.
 - pos: choose from the allowed values.
-- meaning: the sense that fits how the word is used in the source sentence, as short plain English. At most three senses separated by "; ", under 60 characters. No dictionary jargon.
-- sentence: one natural sentence at JLPT N3 level (vocabulary and grammar no harder than N3, 15-35 characters) that uses the word, inflected if natural. Do not copy the source sentence or any dictionary example. Write furigana as [reading] directly after every run of kanji, keeping okurigana outside, like \u4ECA\u65E5[\u304D\u3087\u3046]\u306F\u4F53\u80B2[\u305F\u3044\u3044\u304F]\u3092\u4F11[\u3084\u3059]\u307F\u307E\u3059\u3002 Wrap the target word, with its furigana, in ** **, like **\u4F53\u80B2[\u305F\u3044\u3044\u304F]**.
-- translation: natural English translation of your sentence.
-- emoji: exactly one emoji that illustrates the word or sentence.
-Answer only by calling make_card.`;
-  var TOOL = {
-    name: "make_card",
-    description: "Return the cleaned vocabulary card.",
-    input_schema: {
-      type: "object",
-      properties: {
-        word: { type: "string" },
-        reading: { type: "string" },
-        pos: { type: "string", enum: POS_LIST },
-        meaning: { type: "string" },
-        sentence: { type: "string" },
-        translation: { type: "string" },
-        emoji: { type: "string" }
-      },
-      required: ["word", "reading", "pos", "meaning", "sentence", "translation", "emoji"]
-    }
-  };
-  async function ask(cfg2, content) {
-    const { status, json } = await post(
-      cfg2.apiBase.replace(/\/$/, "") + "/v1/messages",
-      { model: cfg2.model, max_tokens: 800, system: SYSTEM, tools: [TOOL], tool_choice: { type: "tool", name: "make_card" }, messages: [{ role: "user", content }] },
-      { "x-api-key": cfg2.apiKey, "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true" }
-    );
-    if (status >= 400 || !json) throw new Error(json?.error?.message || `Claude API error (${status})`);
-    const block = (json.content || []).find((b) => b.type === "tool_use");
-    if (!block) throw new Error("Claude did not return a card");
-    return block.input;
-  }
-  function check(card) {
-    const problems = [];
-    for (const k of ["word", "reading", "meaning", "sentence", "translation"]) if (!String(card[k] || "").trim()) problems.push(`${k} is empty`);
-    if (card.sentence && !card.sentence.includes("**")) problems.push("the target word is not wrapped in ** **");
-    const miss = card.sentence ? missingFurigana(card.sentence) : [];
-    if (miss.length) problems.push(`these kanji have no [reading]: ${miss.join(", ")}`);
-    if (card.reading && KANJI.test(card.reading)) problems.push("reading must be hiragana only");
-    return problems;
-  }
-  async function makeCard(evidence, cfg2) {
-    const base = JSON.stringify(evidence);
-    let card = await ask(cfg2, base);
-    let problems = check(card);
-    if (problems.length) {
-      card = await ask(cfg2, `${base}
+- meaning: the sense that fits the word, in {meaningLanguage}. At most {maxSenses} sense(s) separated by "; ", under 70 characters. No dictionary jargon.
+- sentences: {sentenceCount} natural sentence(s) at JLPT {level} level (vocabulary and grammar no harder than {level}, {lengthHint}) that use the word, inflected if natural. Do not copy dictionary examples. {furiganaRule} Wrap the target word, with its furigana, in ** **, like **\u4F53\u80B2[\u305F\u3044\u3044\u304F]**.
+- Each sentence has its own translation in {meaningLanguage}.
+- emoji: exactly one emoji that illustrates the word or sentence. {pictureRule}
+Answer only by calling make_card.`,ze={short:"8-15 characters",medium:"15-30 characters",long:"25-45 characters"},ft={name:"make_card",description:"Return the cleaned vocabulary card.",input_schema:{type:"object",properties:{word:{type:"string"},reading:{type:"string"},pos:{type:"string",enum:de},meaning:{type:"string"},sentences:{type:"array",items:{type:"object",properties:{sentence:{type:"string"},translation:{type:"string"}},required:["sentence","translation"]}},emoji:{type:"string"}},required:["word","reading","pos","meaning","sentences","emoji"]}};function mt(e){let t=(e.systemPrompt||"").trim()||le,n=K(e),i=e.furiganaMode==="level"?`Write furigana as [reading] directly after kanji that are above JLPT ${n} level, keeping okurigana outside, like \u4ECA\u65E5[\u304D\u3087\u3046]\u306F\u4F53\u80B2[\u305F\u3044\u3044\u304F]\u3092\u4F11[\u3084\u3059]\u307F\u307E\u3059\u3002`:"Write furigana as [reading] directly after every run of kanji, keeping okurigana outside, like \u4ECA\u65E5[\u304D\u3087\u3046]\u306F\u4F53\u80B2[\u305F\u3044\u3044\u304F]\u3092\u4F11[\u3084\u3059]\u307F\u307E\u3059\u3002",o=e.imageType==="custom"?`Picture style: ${e.imageStyle||"clean, simple illustration"}. Choose an emoji that fits that style.`:"",s={"{level}":n,"{meaningLanguage}":e.meaningLanguage||"English","{maxSenses}":String(e.maxSenses||2),"{sentenceCount}":String(e.sentenceCount||1),"{lengthHint}":ze[e.sentenceLength]||ze.medium,"{furiganaRule}":i,"{pictureRule}":o},r=t;for(let[c,d]of Object.entries(s))r=r.split(c).join(d);return(e.extraInstructions||"").trim()&&(r+=`
 
-Your previous answer had problems: ${problems.join("; ")}. Fix them.`);
-      problems = check(card);
-    }
-    if (problems.length) throw new Error("Card needs a look: " + problems.join("; "));
-    card.emoji = [...card.emoji.replace(/\s/g, "")][0] === void 0 ? "\u{1F4D8}" : card.emoji.trim();
-    return card;
-  }
+Extra instructions from the learner (follow these):
+${e.extraInstructions.trim()}`),r}function ht(e){let t={...e},n=[];Array.isArray(e.sentences)&&e.sentences.length?n=e.sentences.map(o=>({sentence:String(o?.sentence||"").trim(),translation:String(o?.translation||"").trim()})):(e.sentence||e.translation)&&(n=[{sentence:String(e.sentence||"").trim(),translation:String(e.translation||"").trim()}]),t.sentences=n.filter(o=>o.sentence||o.translation),delete t.sentence,delete t.translation;let i=String(e.emoji||"").replace(/\s/g,"");return t.emoji=[...i][0]===void 0?"\u{1F4D8}":[...i][0],t.word=String(t.word||"").trim(),t.reading=String(t.reading||"").trim(),t.pos=String(t.pos||"").trim(),t.meaning=String(t.meaning||"").trim(),t}async function bt(e,t){let{status:n,json:i}=await E(e.apiBase.replace(/\/$/,"")+"/v1/messages",{model:re(e),max_tokens:1200,temperature:Math.min(1,Math.max(0,Number(e.temperature)||0)),system:mt(e),tools:[ft],tool_choice:{type:"tool",name:"make_card"},messages:[{role:"user",content:t}]},{"x-api-key":e.apiKey,"anthropic-version":"2023-06-01","anthropic-dangerous-direct-browser-access":"true"});if(n>=400||!i)throw new Error(i?.error?.message||`Claude API error (${n})`);let o=(i.content||[]).find(s=>s.type==="tool_use");if(!o)throw new Error("Claude did not return a card");return ht(o.input)}function vt(e){let t=[];for(let n of["word","reading","meaning"])String(e[n]||"").trim()||t.push(`${n} is empty`);return e.sentences.length||t.push("sentences is empty"),e.sentences.forEach((n,i)=>{n.sentence.trim()||t.push(`sentence ${i+1} is empty`),n.translation.trim()||t.push(`translation ${i+1} is empty`),n.sentence&&!n.sentence.includes("**")&&t.push(`the target word is not wrapped in ** ** in sentence ${i+1}`);let o=n.sentence?Oe(n.sentence):[];o.length&&t.push(`these kanji have no [reading] in sentence ${i+1}: ${o.join(", ")}`)}),e.reading&&j.test(e.reading)&&t.push("reading must be hiragana only"),t}async function ce(e,t,n={}){let i=JSON.stringify(e),o=Math.max(0,Math.min(6,Number(t.retries??x.retries))),s=i+(n.feedback?`
 
-  // src/card.js
-  var MODEL = {
-    name: "Migaki N3 Vocab",
-    templateName: "Word \u2192 Meaning",
-    fields: ["Word", "Reading", "WordRuby", "POS", "Meaning", "Sentence", "SentenceRuby", "Translation", "Image", "WordAudio", "SentenceAudio"]
-  };
-  var FRONT = `<div class="wrap">
-  <div class="chip">N3 \xB7 VOCAB</div>
-  <div class="word">{{Word}}</div>
-  {{#POS}}<div class="pos">{{POS}}</div>{{/POS}}
-  <div class="rule"></div>
-  <div class="sentence">{{Sentence}}</div>
-</div>`;
-  var BACK = `<div class="wrap">
-  <div class="chip">N3 \xB7 VOCAB</div>
-  <div class="word">{{WordRuby}}</div>
-  {{#POS}}<div class="pos">{{POS}}</div>{{/POS}}
-  <div class="meaning">{{Meaning}}</div>
-  <div class="rule"></div>
-  <div class="label">EXAMPLE</div>
-  <div class="sentence">{{SentenceRuby}}</div>
-  <div class="trans">{{Translation}}</div>
-  <div class="audio">
-    {{#WordAudio}}{{WordAudio}}{{/WordAudio}}{{^WordAudio}}{{tts ja_JP:Reading}}{{/WordAudio}}
-    {{#SentenceAudio}}{{SentenceAudio}}{{/SentenceAudio}}{{^SentenceAudio}}{{tts ja_JP:Sentence}}{{/SentenceAudio}}
-  </div>
-  <div class="img">{{Image}}</div>
-</div>`;
-  var CSS = `
-.card { font-family: "Noto Sans JP","Noto Sans CJK JP","Hiragino Sans","Yu Gothic","Meiryo",sans-serif;
-  font-size: 20px; line-height: 1.7; text-align: center; color: #2b2d42;
-  background: linear-gradient(160deg,#fff7ed 0%,#f5f3ff 55%,#e0f2fe 100%); padding: 14px 10px; }
-.wrap { max-width: 520px; margin: 0 auto; padding: 22px 18px 20px; background: #fff; border-radius: 26px;
-  box-shadow: 0 10px 30px rgba(79,70,229,.14),0 2px 6px rgba(0,0,0,.06); border-top: 6px solid #6366f1; }
+${n.feedback}`:""),r="";for(let c=0;c<=o;c++)try{let d=await bt(t,s),m=vt(d);if(!m.length)return d;r="Card needs a look: "+m.join("; "),s=`${i}
+
+Your previous answer had problems: ${m.join("; ")}. Fix them.`}catch(d){r=String(d.message||d),s=i+(n.feedback?`
+
+${n.feedback}`:"")}throw new Error(r||"Claude did not return a usable card")}function ue(e,t){let n=re(t),i=420,o=210+130*Math.max(0,(Number(t.sentenceCount)||1)-1),s=e*i,r=e*o,c=/haiku/i.test(n)?{in:1,out:5}:/opus/i.test(n)?{in:15,out:75}:{in:3,out:15},d=s/1e6*c.in+r/1e6*c.out;return{inputTokens:s,outputTokens:r,totalTokens:s+r,cost:d,model:n}}var He=["Word","Reading","WordRuby","Chip","POS","Meaning","Sentence","SentenceRuby","Translation","Image","WordAudio","SentenceAudio"],Ue="Word \u2192 Meaning";function ge(e){return(e.cardTypeName||"").trim()||"Migaki Vocab"}function q(e){return Array.isArray(e.sentences)&&e.sentences.length?e.sentences.map(t=>({sentence:String(t?.sentence||"").trim(),translation:String(t?.translation||"").trim()})):e.sentence||e.translation?[{sentence:String(e.sentence||"").trim(),translation:String(e.translation||"").trim()}]:[]}function _e(e,t){let n=e.audioWord||"none",i=e.audioSentence||"none",o="",s="";n==="anki"?o="{{tts ja_JP:Reading}}":n==="google"&&(o="{{#WordAudio}}{{WordAudio}}{{/WordAudio}}"),i==="anki"?s="{{tts ja_JP:Sentence}}":i==="google"&&(s="{{#SentenceAudio}}{{SentenceAudio}}{{/SentenceAudio}}");let r=t==="front"?e.frontAudio:e.backAudio,c=t==="front"?e.frontAudio:e.backAudio,d=[r?o:"",c?s:""].filter(Boolean);return d.length?`<div class="audio">${d.join(" ")}</div>`:""}function V(e){let t="";e.frontWord&&(t+=`<div class="word">{{Word}}</div>
+`),e.frontReading&&(t+=`<div class="reading">{{Reading}}</div>
+`),e.frontPos&&(t+=`{{#POS}}<div class="pos">{{POS}}</div>{{/POS}}
+`),e.frontMeaning&&(t+=`{{#Meaning}}<div class="meaning">{{Meaning}}</div>{{/Meaning}}
+`),(e.frontSentence||e.frontTranslation)&&(t+=`<div class="rule"></div>
+`,e.frontSentence&&(t+=`<div class="sentence">{{${e.frontReading?"SentenceRuby":"Sentence"}}}</div>
+`),e.frontTranslation&&(t+=`<div class="trans">{{Translation}}</div>
+`)),e.frontImage&&(t+=`{{#Image}}<div class="img">{{Image}}</div>{{/Image}}
+`),t+=_e(e,"front");let n="";e.backWord?n+=`<div class="word">{{${e.backReading?"WordRuby":"Word"}}}</div>
+`:e.backReading&&(n+=`<div class="reading">{{Reading}}</div>
+`),e.backPos&&(n+=`{{#POS}}<div class="pos">{{POS}}</div>{{/POS}}
+`),e.backMeaning&&(n+=`{{#Meaning}}<div class="meaning">{{Meaning}}</div>{{/Meaning}}
+`),(e.backSentence||e.backTranslation)&&(e.backMeaning&&(n+=`<div class="rule"></div>
+`),e.backSentence&&(n+=`<div class="label">EXAMPLE</div>
+<div class="sentence">{{${e.backReading?"SentenceRuby":"Sentence"}}}</div>
+`),e.backTranslation&&(n+=`<div class="trans">{{Translation}}</div>
+`)),e.backImage&&(n+=`{{#Image}}<div class="img">{{Image}}</div>{{/Image}}
+`),n+=_e(e,"back");let i=`<div class="wrap">
+{{#Chip}}<div class="chip">{{Chip}}</div>{{/Chip}}
+${t}</div>`,o=`<div class="wrap">
+{{#Chip}}<div class="chip">{{Chip}}</div>{{/Chip}}
+${n}</div>`;return{front:i,back:o}}function Je(e,t){let n=String(t||"").replace(/["';{}<>]/g,"").trim();return e==="custom"&&n?`"${n}","Noto Sans JP","Noto Sans CJK JP","Hiragino Sans","Yu Gothic",sans-serif`:e==="serif"?'"Noto Serif JP","Noto Serif CJK JP","Hiragino Mincho ProN","Yu Mincho","MS Mincho",serif':'"Noto Sans JP","Noto Sans CJK JP","Hiragino Sans","Yu Gothic","Meiryo",sans-serif'}function Y(e){let t=se(e,!1),n=se(e,!0),i=Je(e.fontBody,e.fontBodyCustom),o=Je(e.fontWord,e.fontWordCustom),s=Number(e.cornerRadius)||0,r=e.shadow?"box-shadow: 0 10px 30px rgba(30,27,75,.16), 0 2px 6px rgba(0,0,0,.07);":"box-shadow: none;",c=e.shadow?"box-shadow: 0 10px 30px rgba(0,0,0,.5);":"box-shadow: none;",d=Math.max(.25,Math.min(1.4,(Number(e.furiganaSize)||50)/100)),m=e.furiganaColorLight||"#7c3aed",f=e.furiganaColorNight||"#c4b5fd",g=S=>{switch(e.highlightStyle){case"underline":return`.hl { color: ${S.hl}; font-weight: 700; text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 3px; }`;case"color":return`.hl { color: ${S.hl}; font-weight: 700; }`;case"none":return".hl { font-weight: 700; }";default:return`.hl { color: ${S.hl}; font-weight: 700; background: linear-gradient(transparent 62%, ${S.hlBg} 62%); }`}};return`
+.card { font-family: ${i};
+  font-size: 20px; line-height: 1.7; text-align: center; color: ${t.text};
+  background: linear-gradient(160deg, ${t.bg} 0%, ${t.bg2} 100%); padding: 14px 10px; }
+.wrap { max-width: 520px; margin: 0 auto; padding: 22px 18px 20px; background: ${t.card}; border-radius: ${s}px;
+  ${r} border-top: 6px solid ${t.accent}; }
 .chip { display: inline-block; font-size: 11px; letter-spacing: 2px; font-weight: 700; color: #fff;
-  background: linear-gradient(90deg,#6366f1,#8b5cf6); padding: 3px 12px; border-radius: 999px; margin-bottom: 10px; }
-.word { font-family: "Noto Serif JP","Noto Serif CJK JP","Hiragino Mincho ProN","Yu Mincho","MS Mincho",serif;
-  font-weight: 700; font-size: 46px; line-height: 1.5; color: #3730a3; margin: 2px 0; }
-.pos { display: inline-block; font-size: 12px; font-weight: 700; color: #0f766e; background: #ccfbf1; padding: 2px 11px; border-radius: 999px; margin-top: 2px; }
-.meaning { font-size: 21px; font-weight: 700; color: #be185d; margin: 12px 4px 2px; line-height: 1.45; }
-.rule { height: 2px; width: 60%; margin: 16px auto; border-radius: 2px; background: linear-gradient(90deg,transparent,#c7d2fe,transparent); }
-.label { font-size: 11px; letter-spacing: 2px; font-weight: 700; color: #a5b4fc; margin-bottom: 2px; }
-.sentence { font-size: 24px; line-height: 2.1; color: #1e1b4b; }
-.hl { color: #e11d48; font-weight: 700; background: linear-gradient(transparent 62%,#fecdd3 62%); }
-.trans { font-size: 15px; color: #64748b; margin-top: 2px; line-height: 1.5; font-style: italic; }
+  background: linear-gradient(90deg, ${t.accent}, ${t.accent2}); padding: 3px 12px; border-radius: 999px; margin-bottom: 10px; }
+.word { font-family: ${o}; font-weight: 700; font-size: ${Number(e.wordSize)||46}px; line-height: 1.5; color: ${t.accent}; margin: 2px 0; }
+.reading { font-size: 16px; color: ${t.trans}; margin-top: -2px; }
+.pos { display: inline-block; font-size: 12px; font-weight: 700; color: ${t.posText}; background: ${t.posBg}; padding: 2px 11px; border-radius: 999px; margin-top: 2px; }
+.meaning { font-size: ${Number(e.meaningSize)||21}px; font-weight: 700; color: ${t.meaning}; margin: 12px 4px 2px; line-height: 1.45; }
+.rule { height: 2px; width: 60%; margin: 16px auto; border-radius: 2px; background: linear-gradient(90deg, transparent, ${t.rule}, transparent); }
+.label { font-size: 11px; letter-spacing: 2px; font-weight: 700; color: ${t.accent}; opacity: .8; margin-bottom: 2px; }
+.sentence { font-size: ${Number(e.sentenceSize)||24}px; line-height: 2.1; color: ${t.sentence}; }
+.hl { color: ${t.hl}; }
+${g(t)}
+.trans { font-size: 15px; color: ${t.trans}; margin-top: 2px; line-height: 1.5; font-style: italic; }
 .audio { margin-top: 8px; }
-ruby rt { font-size: .5em; color: #7c3aed; font-weight: 400; letter-spacing: 0; }
-.word ruby rt { font-size: .34em; color: #8b5cf6; }
+.sound { display: inline-block; font-size: 13px; color: ${t.accent}; margin: 0 6px; }
+ruby rt { font-size: ${d}em; color: ${m}; font-weight: 400; letter-spacing: 0; }
+.word ruby rt { font-size: ${Math.max(.28,d*.68)}em; }
 .img { margin-top: 18px; }
-.img img { width: 100%; max-width: 380px; height: auto; border-radius: 18px; box-shadow: 0 6px 18px rgba(0,0,0,.15); }
-.nightMode.card, .night_mode.card { color: #e5e7f5; background: linear-gradient(160deg,#0f1020 0%,#17142e 60%,#0b1b2b 100%); }
-.nightMode .wrap, .night_mode .wrap, .card.nightMode .wrap { background: #1b1d33; border-top-color: #818cf8; box-shadow: 0 10px 30px rgba(0,0,0,.5); }
-.nightMode .word, .night_mode .word { color: #c7d2fe; }
-.nightMode .meaning, .night_mode .meaning { color: #f9a8d4; }
-.nightMode .sentence, .night_mode .sentence { color: #f1f5f9; }
-.nightMode .hl, .night_mode .hl { color: #fda4af; background: linear-gradient(transparent 62%,rgba(244,63,94,.35) 62%); }
-.nightMode .trans, .night_mode .trans { color: #94a3b8; }
-.nightMode .pos, .night_mode .pos { background: #134e4a; color: #99f6e4; }
-.nightMode ruby rt, .night_mode ruby rt { color: #c4b5fd; }
-.nightMode .rule, .night_mode .rule { background: linear-gradient(90deg,transparent,#4338ca,transparent); }
-`;
-  function buildFields(card, imageName) {
-    return {
-      Word: card.word,
-      Reading: card.reading,
-      WordRuby: alignRuby(card.word.replace(/^〜/, ""), card.reading).replace(/^/, card.word.startsWith("\u301C") ? "\u301C" : ""),
-      POS: card.pos,
-      Meaning: esc(card.meaning),
-      Sentence: bracketToPlainHtml(card.sentence),
-      SentenceRuby: bracketToRuby(card.sentence),
-      Translation: esc(card.translation),
-      Image: imageName ? `<img src="${imageName}">` : "",
-      WordAudio: "",
-      SentenceAudio: ""
-    };
-  }
-  function previewHtml(fields, imageDataUrl) {
-    const f = fields;
-    return `<div class="card nightMode"><div class="wrap">
-    <div class="chip">N3 \xB7 VOCAB</div><div class="word">${f.WordRuby}</div>
-    <div class="pos">${esc(f.POS)}</div><div class="meaning">${f.Meaning}</div><div class="rule"></div>
-    <div class="label">EXAMPLE</div><div class="sentence">${f.SentenceRuby}</div><div class="trans">${f.Translation}</div>
-    ${imageDataUrl ? `<div class="img"><img src="${imageDataUrl}"></div>` : ""}</div></div>`;
-  }
-  var PALETTES = [
-    ["#ffecd2", "#fcb69f"],
-    ["#e0eafc", "#cfdef3"],
-    ["#d4fce5", "#a7f3d0"],
-    ["#ffdfeb", "#fab0ce"],
-    ["#e9e1ff", "#c4b5fd"],
-    ["#fef9c3", "#fde047"],
-    ["#cffafe", "#7dd3fc"],
-    ["#ffe4e6", "#fda4af"]
-  ];
-  function makeImage(emoji, seedText) {
-    let h = 0;
-    for (const c of seedText) h = h * 31 + c.codePointAt(0) >>> 0;
-    const [c1, c2] = PALETTES[h % PALETTES.length];
-    const W = 560, H = 340, cv = document.createElement("canvas");
-    cv.width = W;
-    cv.height = H;
-    const g = cv.getContext("2d");
-    const grad = g.createLinearGradient(0, 0, W, H);
-    grad.addColorStop(0, c1);
-    grad.addColorStop(1, c2);
-    g.fillStyle = grad;
-    g.fillRect(0, 0, W, H);
-    let s = h || 1;
-    const rnd = () => (s = s * 1664525 + 1013904223 >>> 0) / 4294967296;
-    for (let i = 0; i < 9; i++) {
-      g.fillStyle = `rgba(255,255,255,${0.15 + rnd() * 0.2})`;
-      g.beginPath();
-      g.arc(rnd() * W, rnd() * H, 14 + rnd() * 46, 0, 7);
-      g.fill();
-    }
-    g.fillStyle = "rgba(255,255,255,.62)";
-    g.beginPath();
-    g.arc(W / 2, H / 2, 135, 0, 7);
-    g.fill();
-    g.fillStyle = "rgba(255,255,255,.45)";
-    g.beginPath();
-    g.arc(W / 2, H / 2, 112, 0, 7);
-    g.fill();
-    g.font = '150px "Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif';
-    g.textAlign = "center";
-    g.textBaseline = "middle";
-    g.shadowColor = "rgba(0,0,0,.25)";
-    g.shadowBlur = 14;
-    g.shadowOffsetY = 6;
-    g.fillText(emoji, W / 2, H / 2 + 8);
-    const url = cv.toDataURL("image/jpeg", 0.86);
-    return { url, base64: url.split(",")[1] };
-  }
-  async function googleTts(text, key, post2) {
-    const { status, json } = await post2(`https://texttospeech.googleapis.com/v1/text:synthesize?key=${encodeURIComponent(key)}`, {
-      input: { text },
-      voice: { languageCode: "ja-JP", name: "ja-JP-Neural2-B" },
-      audioConfig: { audioEncoding: "MP3" }
-    });
-    if (status >= 400 || !json?.audioContent) throw new Error(json?.error?.message || "Google TTS failed");
-    return json.audioContent;
-  }
+.img img { width: 100%; max-width: 380px; height: auto; border-radius: ${Math.max(0,s*.7)}px; box-shadow: 0 6px 18px rgba(0,0,0,.15); }
 
-  // src/main.js
-  var cardStyle = document.createElement("style");
-  cardStyle.textContent = CSS;
-  document.head.append(cardStyle);
-  var DEFAULTS = {
-    ankiUrl: "http://127.0.0.1:8765",
-    apiKey: "",
-    apiBase: "https://api.anthropic.com",
-    model: "claude-sonnet-5-5",
-    sourceType: "yomitan sentence minned cards",
-    deck: "LN N3 Vocab",
-    afterClean: "archive",
-    archiveDeck: "LN Raw",
-    audio: "anki",
-    googleKey: "",
-    auto: false
-  };
-  var load = () => {
-    try {
-      return { ...DEFAULTS, ...JSON.parse(localStorage.getItem("migaki.settings") || "{}") };
-    } catch {
-      return { ...DEFAULTS };
-    }
-  };
-  var cfg = load();
-  var state = { connected: null, error: "", pending: [], rows: [], busy: false, done: 0, total: 0, setupDone: false };
-  var $ = (id) => document.getElementById(id);
-  var anki = () => new Anki(cfg.ankiUrl);
-  var kb = (n) => n >= 1e3 ? (n / 1e3).toFixed(1) + "k" : String(n);
-  async function refresh() {
-    if (state.busy) return;
-    try {
-      await anki().version();
-      state.connected = true;
-      state.error = "";
-      state.pending = await anki().find(`"note:${cfg.sourceType}" -tag:migaki`);
-    } catch (e) {
-      state.connected = false;
-      state.error = String(e.message || e);
-      state.pending = [];
-    }
-    render();
-  }
-  async function setup(a) {
-    if (state.setupDone) return;
-    await a.ensureModel({ name: MODEL.name, fields: MODEL.fields, css: CSS, templateName: MODEL.templateName, front: FRONT, back: BACK });
-    await a.createDeck(cfg.deck);
-    if (cfg.afterClean === "archive") await a.createDeck(cfg.archiveDeck);
-    state.setupDone = true;
-  }
-  async function processNote(id, row) {
-    const a = anki();
-    const [info] = await a.info([id]);
-    if (!info || !info.fields) throw new Error("Note not found in Anki");
-    const parsed = readYomitanNote(info);
-    row.word = parsed.evidence.dictionaryHeadword || parsed.evidence.expression || parsed.evidence.reading;
-    row.msg = "Asking Claude\u2026";
-    render();
-    const card = await makeCard(parsed.evidence, cfg);
-    row.word = card.word;
-    row.reading = card.reading;
-    row.meaning = card.meaning;
-    row.msg = "Saving\u2026";
-    render();
-    await setup(a);
-    const img = makeImage(card.emoji, card.word);
-    const imgName = `migaki_${Date.now().toString(36)}_${id}.jpg`;
-    await a.storeMedia(imgName, img.base64);
-    const fields = buildFields(card, imgName);
-    if (cfg.audio === "google" && cfg.googleKey) {
-      const stamp = `${Date.now().toString(36)}_${id}`;
-      const w = await googleTts(card.reading, cfg.googleKey, post);
-      await a.storeMedia(`migaki_w_${stamp}.mp3`, w);
-      fields.WordAudio = `[sound:migaki_w_${stamp}.mp3]`;
-      const s = await googleTts(bracketToText(card.sentence), cfg.googleKey, post);
-      await a.storeMedia(`migaki_s_${stamp}.mp3`, s);
-      fields.SentenceAudio = `[sound:migaki_s_${stamp}.mp3]`;
-    }
-    let duplicate = false;
-    try {
-      await a.addNote({
-        deckName: cfg.deck,
-        modelName: MODEL.name,
-        fields,
-        tags: ["migaki"],
-        options: { allowDuplicate: false, duplicateScope: "deck" }
-      });
-    } catch (e) {
-      if (/duplicate/i.test(e.message)) duplicate = true;
-      else throw e;
-    }
-    if (cfg.afterClean === "delete") await a.deleteNotes([id]);
-    else {
-      await a.addTags([id], "migaki");
-      if (cfg.afterClean === "archive") {
-        await a.changeDeck(parsed.cards, cfg.archiveDeck);
-        await a.suspend(parsed.cards);
-      }
-    }
-    row.status = duplicate ? "skipped" : "done";
-    row.msg = duplicate ? "Already in your deck, original tidied away" : "";
-    row.saved = Math.max(0, parsed.rawSize - JSON.stringify(fields).length);
-    row.preview = previewHtml(fields, img.url);
-  }
-  async function cleanAll() {
-    if (state.busy || !state.pending.length) return;
-    if (!cfg.apiKey) {
-      openSettings();
-      return;
-    }
-    state.busy = true;
-    state.total = state.pending.length;
-    state.done = 0;
-    const ids = [...state.pending];
-    for (const id of ids) {
-      const row = { id, status: "working", word: "\u2026", reading: "", meaning: "", msg: "Reading the card\u2026", open: false };
-      state.rows.unshift(row);
-      render();
-      try {
-        await processNote(id, row);
-      } catch (e) {
-        row.status = "error";
-        row.msg = String(e.message || e);
-      }
-      state.done++;
-      render();
-    }
-    state.busy = false;
-    await refresh();
-  }
-  function render() {
-    const s = $("status");
-    if (state.connected === null) s.innerHTML = '<span class="dot"></span>Looking for Anki\u2026';
-    else if (state.connected) s.innerHTML = '<span class="dot ok"></span>Connected to Anki';
-    else s.innerHTML = `<span class="dot bad"></span><span>Can't reach Anki. Open it with AnkiConnect running. <button id="retry">Try again</button></span>`;
-    const n = state.pending.length, inbox = $("inbox");
-    if (state.busy) {
-      inbox.innerHTML = `<p class="big">Cleaning ${state.done + 1 > state.total ? state.total : state.done + 1} of ${state.total}</p><p class="sub">Keep this app open until it finishes.</p>
-      <div class="bar"><i style="width:${state.done / state.total * 100}%"></i></div>`;
-    } else if (!state.connected) {
-      inbox.innerHTML = `<p class="big">Waiting for Anki</p><p class="sub">${esc(state.error || "Start Anki, then tap Try again.")}</p>`;
-    } else if (n) {
-      inbox.innerHTML = `<p class="big">${n} new Yomitan card${n > 1 ? "s" : ""} to clean</p>
-      <p class="sub">Each one keeps the word, its meaning and one N3 sentence.</p>
-      <button class="primary" id="clean">Clean ${n} card${n > 1 ? "s" : ""}</button>`;
-    } else {
-      inbox.innerHTML = `<p class="big">Nothing to clean</p><p class="sub">Mine a word with Yomitan and it will show up here.</p>`;
-    }
-    $("list").innerHTML = state.rows.map((r, i) => `
-    <article class="row-card ${r.status}${r.open ? " open" : ""}">
-      <button class="row-head" data-i="${i}" ${r.preview ? "" : "disabled"} aria-expanded="${!!r.open}">
-        <span class="row-word">${esc(r.word)}${r.reading && r.reading !== r.word ? `<small>${esc(r.reading)}</small>` : ""}</span>
-        ${r.saved ? `<span class="row-stat">${kb(r.saved)} characters cut</span>` : "<span></span>"}
-        <span class="row-meaning">${esc(r.status === "done" ? r.meaning : r.msg || r.meaning)}</span>
-      </button>
-      ${r.preview ? `<div class="row-preview">${r.preview}</div>` : ""}
-    </article>`).join("");
-  }
-  document.addEventListener("click", (e) => {
-    const t = e.target.closest("button");
-    if (!t) return;
-    if (t.id === "clean") cleanAll();
-    else if (t.id === "retry") {
-      state.connected = null;
-      render();
-      refresh();
-    } else if (t.classList.contains("row-head")) {
-      const r = state.rows[+t.dataset.i];
-      if (r) {
-        r.open = !r.open;
-        render();
-      }
-    }
-  });
-  function openSettings() {
-    const f = $("settings-form");
-    for (const el of f.elements) {
-      if (!el.name) continue;
-      if (el.type === "checkbox") el.checked = !!cfg[el.name];
-      else el.value = cfg[el.name] ?? "";
-    }
-    $("settings").showModal();
-  }
-  $("open-settings").addEventListener("click", openSettings);
-  $("settings-form").addEventListener("submit", (e) => {
-    if (e.submitter?.value !== "save") return;
-    const next = { ...cfg };
-    for (const el of e.target.elements) {
-      if (!el.name) continue;
-      next[el.name] = el.type === "checkbox" ? el.checked : el.value.trim() || DEFAULTS[el.name];
-    }
-    if (!e.target.elements.apiKey.value.trim()) next.apiKey = "";
-    if (!e.target.elements.googleKey.value.trim()) next.googleKey = "";
-    cfg = next;
-    localStorage.setItem("migaki.settings", JSON.stringify(cfg));
-    state.setupDone = false;
-    refresh();
-  });
-  render();
-  refresh();
-  setInterval(async () => {
-    await refresh();
-    if (cfg.auto && cfg.apiKey && !state.busy && state.pending.length) cleanAll();
-  }, 2e4);
-})();
+.card.nightMode, .card.night_mode { color: ${n.text}; background: linear-gradient(160deg, ${n.bg} 0%, ${n.bg2} 100%); }
+.card.nightMode .wrap, .card.night_mode .wrap { background: ${n.card}; border-top-color: ${n.accent}; ${c} }
+.card.nightMode .word, .card.night_mode .word { color: ${n.accent}; }
+.card.nightMode .reading, .card.night_mode .reading { color: ${n.trans}; }
+.card.nightMode .meaning, .card.night_mode .meaning { color: ${n.meaning}; }
+.card.nightMode .sentence, .card.night_mode .sentence { color: ${n.sentence}; }
+.card.nightMode .trans, .card.night_mode .trans { color: ${n.trans}; }
+.card.nightMode .pos, .card.night_mode .pos { background: ${n.posBg}; color: ${n.posText}; }
+.card.nightMode .label, .card.night_mode .label { color: ${n.accent}; }
+.card.nightMode .sound, .card.night_mode .sound { color: ${n.accent}; }
+.card.nightMode .rule, .card.night_mode .rule { background: linear-gradient(90deg, transparent, ${n.rule}, transparent); }
+.card.nightMode .hl, .card.night_mode .hl { color: ${n.hl}; }
+.card.nightMode .hl, .night_mode .hl { ${e.highlightStyle==="marker"?`background: linear-gradient(transparent 62%, ${n.hlBg} 62%);`:""} ${e.highlightStyle==="underline"?"text-decoration: underline;":""} }
+.card.nightMode ruby rt, .card.night_mode ruby rt { color: ${f}; }
+`}function pe(e,t,n){let i=q(e),o=String(e.word||""),s=String(e.reading||""),r=e.chip!==void 0?e.chip:n.chipText||"",c=Re(o.replace(/^〜/,""),s).replace(/^/,o.startsWith("\u301C")?"\u301C":"");return{Word:p(o),Reading:p(s),WordRuby:c,Chip:p(r||""),POS:p(e.pos||""),Meaning:p(e.meaning||""),Sentence:i.map(d=>je(d.sentence)).join("<br>"),SentenceRuby:i.map(d=>Be(d.sentence)).join("<br>"),Translation:i.map(d=>p(d.translation)).join("<br>"),Image:n.imageType!=="none"&&t?`<img src="${t}">`:"",WordAudio:"",SentenceAudio:""}}function Ke(e){return String(e||"").replace(/<[^>]+>/g,"")}function wt(e,t){let n=e;for(let i=0;i<4;i++){let o=n;if(n=n.replace(/\{\{#(\w+)\}\}([\s\S]*?)\{\{\/\1\}\}/g,(s,r,c)=>String(t[r]??"").trim()?c:""),n=n.replace(/\{\{\^(\w+)\}\}([\s\S]*?)\{\{\/\1\}\}/g,(s,r,c)=>String(t[r]??"").trim()?"":c),n===o)break}return n=n.replace(/\{\{tts ja_JP:(\w+)\}\}/g,(i,o)=>`<span class="sound" title="Anki Japanese voice">\u{1F50A} ${p(Ke(t[o]||""))}</span>`),n=n.replace(/\{\{(\w+)\}\}/g,(i,o)=>t[o]??""),n}function fe(e,t,n,i="back",o=!1){let s=pe(t,null,e);e.imageType!=="none"&&n&&(s.Image=`<img src="${n}">`),e.audioWord==="google"&&(s.WordAudio=`<span class="sound" title="Audio file">\u{1F50A} ${p(t.reading||t.word||"")}</span>`),e.audioSentence==="google"&&(s.SentenceAudio=`<span class="sound" title="Audio file">\u{1F50A} ${p(Ke(s.Sentence||""))}</span>`),e.audioWord!=="google"&&(s.WordAudio=s.WordAudio||""),e.audioSentence!=="google"&&(s.SentenceAudio=s.SentenceAudio||"");let{front:r,back:c}=V(e),m=wt(i==="front"?r:c,s),f=Y(e);return`<!doctype html><html><head><meta charset="utf-8"><style>
+html,body{margin:0;padding:0}body{padding:14px;background:${o?"#0b0d17":"#eef2f7"};font-family:system-ui,sans-serif}
+${f}
+</style></head><body><div class="card${o?" nightMode":""}">${m}</div></body></html>`}var Fe=[["#ffecd2","#fcb69f"],["#e0eafc","#cfdef3"],["#d4fce5","#a7f3d0"],["#ffdfeb","#fab0ce"],["#e9e1ff","#c4b5fd"],["#fef9c3","#fde047"],["#cffafe","#7dd3fc"],["#ffe4e6","#fda4af"]];function me(e,t){let n=0;for(let I of t)n=n*31+I.codePointAt(0)>>>0;let[i,o]=Fe[n%Fe.length],s=560,r=340,c=document.createElement("canvas");c.width=s,c.height=r;let d=c.getContext("2d"),m=d.createLinearGradient(0,0,s,r);m.addColorStop(0,i),m.addColorStop(1,o),d.fillStyle=m,d.fillRect(0,0,s,r);let f=n||1,g=()=>(f=f*1664525+1013904223>>>0)/4294967296;for(let I=0;I<9;I++)d.fillStyle=`rgba(255,255,255,${.15+g()*.2})`,d.beginPath(),d.arc(g()*s,g()*r,14+g()*46,0,7),d.fill();d.fillStyle="rgba(255,255,255,.62)",d.beginPath(),d.arc(s/2,r/2,135,0,7),d.fill(),d.fillStyle="rgba(255,255,255,.45)",d.beginPath(),d.arc(s/2,r/2,112,0,7),d.fill(),d.font='150px "Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif',d.textAlign="center",d.textBaseline="middle",d.shadowColor="rgba(0,0,0,.25)",d.shadowBlur=14,d.shadowOffsetY=6,d.fillText(e||"\u{1F4D8}",s/2,r/2+8);let S=c.toDataURL("image/jpeg",.86);return{url:S,base64:S.split(",")[1]}}async function he(e,t,n){let i=(t.googleVoice||"ja-JP-Neural2-B").trim(),o=Math.min(4,Math.max(.25,Number(t.googleSpeed)||1)),{status:s,json:r}=await n(`https://texttospeech.googleapis.com/v1/text:synthesize?key=${encodeURIComponent(t.googleKey)}`,{input:{text:e},voice:{languageCode:"ja-JP",name:i},audioConfig:{audioEncoding:"MP3",speakingRate:o}});if(s>=400||!r?.audioContent)throw new Error(r?.error?.message||"Google TTS failed");return r.audioContent}var u=e=>document.getElementById(e);function yt(){let e={};try{e=JSON.parse(localStorage.getItem("migaki.settings")||"{}")||{}}catch{e={}}return e.audio&&!e.audioWord&&(e.audioWord=e.audio,e.audioSentence=e.audio),{...x,...e}}var l=yt(),T=()=>{try{localStorage.setItem("migaki.settings",JSON.stringify(l))}catch{}};function qe(e,t){try{return JSON.parse(localStorage.getItem(e)||"null")??t}catch{return t}}function $t(){try{let e=a.rows.slice(0,100).map(t=>({key:t.key,id:t.id,time:t.time,status:t.status,word:t.word,reading:t.reading,meaning:t.meaning,card:t.card,msg:t.msg,ms:t.ms,saved:t.saved}));localStorage.setItem("migaki.rows",JSON.stringify(e))}catch{}}function ke(){return{word:"\u4F53\u80B2",reading:"\u305F\u3044\u3044\u304F",pos:"Noun",meaning:"physical education (PE); gym class",sentences:[{sentence:"\u4ECA\u65E5[\u304D\u3087\u3046]\u306E**\u4F53\u80B2[\u305F\u3044\u3044\u304F]**\u306F\u96E8[\u3042\u3081]\u306E\u305F\u3081\u3001\u4F53\u80B2[\u305F\u3044\u3044\u304F]\u9928[\u304B\u3093]\u3067\u884C[\u304A\u3053\u306A]\u3044\u307E\u3059\u3002",translation:"Because of the rain, today's PE class will be held in the gym."}],emoji:"\u{1F3C3}"}}var a={connected:null,error:"",pendingItems:[],pendingNew:[],pendingOlder:[],scopeIds:[],olderSelected:new Set,olderSearch:"",olderSort:{key:"added",dir:1},cleanedSort:{key:"time",dir:-1},rows:qe("migaki.rows",[]),lastBatch:qe("migaki.lastBatch",null),busy:!1,done:0,total:0,setupDone:!1,view:"inbox",settingsTab:"connection",log:[],logOpen:!0,previewCard:ke(),previewImageUrl:null,previewSide:"back",previewNight:null,previewNote:"Sample card",kbdId:null,settingsDirty:!1};a.rows.forEach((e,t)=>{e.key||(e.key=`${e.time||Date.now()}-${e.id||t}-${t}`)});var Se=()=>new U(l.ankiUrl),be=new Map;function Z(e,t){let n=`${e}|${t}`;return be.has(n)||be.set(n,me(e||"\u{1F4D8}",t||"word").url),be.get(n)}var G=e=>e>=1e3?(e/1e3).toFixed(1)+"k":String(e),tt=e=>"$"+(e<.1?e.toFixed(3):e.toFixed(2)),nt=e=>e?new Date(e).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit",second:"2-digit"}):"\u2014",z=e=>e?new Date(e).toLocaleString():"\u2014",kt=e=>e>=1e3?(e/1e3).toFixed(1)+"k":String(e);function h(e,t="info",n=3600){let i=document.createElement("div");i.className=`toast ${t}`,i.textContent=e,u("toasts").appendChild(i),setTimeout(()=>{i.classList.add("out"),setTimeout(()=>i.remove(),250)},n)}function w(e,t){a.log.push({t:Date.now(),level:e,text:t}),a.log.length>400&&a.log.shift(),xe()}function xe(){let e=u("log-body");e&&(e.innerHTML=a.log.map(t=>`<div class="log-line ${t.level}"><span class="log-time">${nt(t.t)}</span><span>${p(t.text)}</span></div>`).join("")||'<div class="log-empty">No activity yet.</div>',u("log-count").textContent=a.log.length?`(${a.log.length})`:"",e.scrollTop=e.scrollHeight)}function St(e,t){if(l.notifications)try{if(window.native?.notify){window.native.notify(e,t);return}typeof Notification<"u"&&Notification.permission==="granted"&&new Notification(e,{body:t})}catch{}}var we=null;function Te({title:e,bodyHtml:t,okLabel:n="OK",cancelLabel:i="Cancel",danger:o=!1}){return new Promise(s=>{we=s,u("confirm-title").textContent=e,u("confirm-body").innerHTML=t;let r=u("confirm-ok");r.textContent=n,r.className=o?"danger":"primary",u("confirm-cancel").textContent=i,u("confirm-dialog").showModal()})}function Ce(e){let t=u("confirm-dialog");t.open&&t.close();let n=we;we=null,n&&n(e)}u("confirm-form").addEventListener("submit",e=>{e.preventDefault(),Ce(!0)});u("confirm-cancel").addEventListener("click",()=>Ce(!1));u("confirm-dialog").addEventListener("cancel",e=>{e.preventDefault(),Ce(!1)});var _=null;function xt(e,t){return new Promise(n=>{_=n;let i=u("review-form").elements,o=q(e);i.revWord.value=e.word||"",i.revReading.value=e.reading||"",i.revPos.value=e.pos||"",i.revChip.value=e.chip!==void 0?e.chip:l.chipText||"",i.revMeaning.value=e.meaning||"",i.revSentences.value=o.map(s=>s.sentence).join(`
+`),i.revTranslations.value=o.map(s=>s.translation).join(`
+`),i.revEmoji.value=e.emoji||"",u("review-source").textContent=`Source: ${t.word||""}${t.reading?" ("+t.reading+")":""}`,it(),u("review-dialog").showModal(),i.revWord.focus()})}function at(){let e=u("review-form").elements,t=e.revSentences.value.split(`
+`).map(o=>o.trim()).filter(Boolean),n=e.revTranslations.value.split(`
+`).map(o=>o.trim()).filter(Boolean),i=e.revEmoji.value.trim();return{word:e.revWord.value.trim(),reading:e.revReading.value.trim(),pos:e.revPos.value.trim(),meaning:e.revMeaning.value.trim(),chip:e.revChip.value,emoji:[...i][0]||"\u{1F4D8}",sentences:t.map((o,s)=>({sentence:o,translation:n[s]||n[0]||""}))}}function it(){let e=at(),t=l.imageType!=="none"&&e.emoji?Z(e.emoji,e.word):null;u("review-preview").srcdoc=fe(l,e,t,"back",!1)}u("review-form").addEventListener("input",it);u("review-form").addEventListener("submit",e=>{e.preventDefault();let t=e.submitter?.value||"approve",n=at();u("review-dialog").close();let i=_;_=null,i&&i({action:t,card:n})});u("review-dialog").addEventListener("cancel",e=>{e.preventDefault(),u("review-dialog").close();let t=_;_=null,t&&t({action:"skip"})});var ye=window.matchMedia?window.matchMedia("(prefers-color-scheme: dark)"):null,Ne=()=>l.theme==="system"?ye?.matches?"dark":"light":l.theme;function L(){let e=Ne()==="dark";document.documentElement.dataset.theme=e?"dark":"light",document.documentElement.style.colorScheme=e?"dark":"light";let t=u("theme-toggle");t&&(t.textContent=l.theme==="system"?"\u{1F5A5}":e?"\u{1F319}":"\u2600",t.title=`Theme: ${l.theme} (click to change)`)}ye?.addEventListener&&ye.addEventListener("change",()=>{l.theme==="system"&&(L(),A())});function ee(){let e=document.documentElement.style;e.setProperty("--sidebar-w",`${Math.max(160,Math.min(360,Number(l.sidebarWidth)||224))}px`),e.setProperty("--preview-w",`${Math.max(260,Math.min(640,Number(l.previewWidth)||380))}px`)}function te(){try{window.native?.setTray?.(!!l.minimizeToTray),window.native?.setAutoStart?.(!!l.runOnStartup)}catch{}}var X=()=>`"note:${String(l.sourceType||"").replace(/"/g,"")}" -tag:migaki`,J=e=>l.startedAt?e.added!=null?Number(e.added)>=Number(l.startedAt):e.id>=1e12?e.id>=Number(l.startedAt):!0:!1;async function Tt(e,t){let n=[];for(let i=0;i<t.length;i+=150){let o=t.slice(i,i+150),s=await e.info(o);Array.isArray(s)&&n.push(...s.filter(Boolean))}return n}async function Ct(e,t,n){let i=new Set(t),o;switch(l.cleanScope){case"recent":{let s=Math.max(1,Math.floor(Number(l.scopeDays)||7));o=await e.find(`${X()} added:${s}`);break}case"deck":{let s=String(l.scopeDeck||"").replace(/"/g,"").trim();o=s?await e.find(`${X()} deck:"${s}"`):[];break}case"tag":{let s=String(l.scopeTag||"").replace(/"/g,"").trim();o=s?await e.find(`${X()} tag:"${s}"`):[];break}case"all":o=t;break;default:o=n}return o.filter(s=>i.has(s))}async function N(){if(a.busy)return;let e=a.connected;try{let t=Se();await t.version(),a.connected=!0,a.error="",l.startedAt||(l.startedAt=Date.now(),T(),w("info",'Start point saved: only cards added from now on are "new".'));let n=await t.find(X()),i=await Tt(t,n);a.pendingItems=i.map(s=>{let r=ie(s);return{id:s.noteId,cards:s.cards||[],info:s,word:r.evidence.word||"(no word)",reading:r.evidence.reading||"",meaning:r.evidence.meaning[0]||"",meanings:r.evidence.meaning,added:s.added!=null?Number(s.added):null,parsed:r}}),a.pendingNew=a.pendingItems.filter(J),a.pendingOlder=a.pendingItems.filter(s=>!J(s));try{a.scopeIds=await Ct(t,n,a.pendingNew.map(s=>s.id))}catch(s){a.scopeIds=[],w("error",`Clean scope query failed: ${s.message||s}`)}let o=new Set(a.pendingItems.map(s=>s.id));for(let s of[...a.olderSelected])o.has(s)||a.olderSelected.delete(s);e!==!0&&w("ok",`Connected to Anki \u2014 ${a.pendingNew.length} new, ${a.pendingOlder.length} older pending.`)}catch(t){a.connected=!1,a.error=String(t.message||t),a.pendingItems=[],a.pendingNew=[],a.pendingOlder=[],a.scopeIds=[],e!==!1&&w("error",`Can't reach Anki: ${a.error}`)}C()}var Ve=null;function Ye(){clearTimeout(Ve),Ve=setTimeout(()=>{N()},450)}async function Nt(e){if(a.setupDone)return;let t=V(l);await e.ensureModel({name:ge(l),fields:He,css:Y(l),templateName:Ue,front:t.front,back:t.back}),await e.createDeck(l.deck||"LN Vocab"),l.afterClean==="archive"&&await e.createDeck(l.archiveDeck||"LN Raw"),a.setupDone=!0}function Mt(){return String(l.apiKey||"").trim()?!0:(h("Add your Claude API key in Settings first.","error"),O("settings"),!1)}async function At(e,t){try{return t?.length&&(await e.cardsInfo(t))?.[0]?.deck||""}catch{return""}}async function It(e,t,n,i){let o=`${Date.now().toString(36)}_${i}`;if(l.audioWord==="google"){let s=await he(n.reading||n.word,l,E),r=`migaki_w_${o}.mp3`;await e.storeMedia(r,s),t.WordAudio=`[sound:${r}]`}if(l.audioSentence==="google"){let s=q(n).map(d=>Pe(d.sentence)).join(" "),r=await he(s,l,E),c=`migaki_s_${o}.mp3`;await e.storeMedia(c,r),t.SentenceAudio=`[sound:${c}]`}}async function Et(e,t,n){let i=Se(),[o]=await i.info([e]);if(!o||!o.fields)throw new Error("Note not found in Anki");let s=ie(o);t.word=s.evidence.word||"\u2026",t.reading=s.evidence.reading||"",t.meaning=s.evidence.meaning[0]||"",t.msg="Asking Claude\u2026",R();let r=await ce(s.evidence,l);if(l.reviewMode)for(let y=0;y<12;y++){t.msg="Waiting for review\u2026",R();let B=await xt(r,s.evidence);if(B.action==="skip"){t.status="skipped",t.msg="Skipped in review",t.card=r,w("warn",`\u21B7 ${s.evidence.word||e}: skipped in review`);return}if(B.action==="regenerate"){t.msg="Regenerating\u2026",R(),r=await ce(s.evidence,l,{feedback:"Write a fresh, different example sentence from the previous one."});continue}r=B.card;break}if(t.card=r,t.word=r.word||t.word,t.reading=r.reading||t.reading,t.meaning=r.meaning||t.meaning,(l.audioWord==="google"||l.audioSentence==="google")&&!String(l.googleKey||"").trim())throw new Error("Google Cloud TTS is selected but no TTS key is set (Settings > Audio).");let d=l.imageType!=="none"&&(l.frontImage||l.backImage)?me(r.emoji,r.word):null,m=d?`migaki_${Date.now().toString(36)}_${e}.jpg`:"",f=pe(r,m,l);if(l.dryRun){let y=[`add a note to "${l.deck}"`];l.afterClean==="archive"?y.push(`move the original to "${l.archiveDeck}" and suspend it`):l.afterClean==="delete"?y.push("delete the original"):y.push("leave the original in place"),t.msg=`Dry run: would ${y.join(" and ")}`+(d?", store an image":"")+(l.audioWord==="google"||l.audioSentence==="google"?", store audio files":"")+". Nothing was changed in Anki.",t.status="dry",t.saved=Math.max(0,s.rawSize-JSON.stringify(f).length),a.previewCard=r,a.previewImageUrl=d?.url||null,a.previewNote=`Dry run \xB7 ${r.word}`,A();return}t.msg="Saving\u2026",R(),await Nt(i),d&&await i.storeMedia(m,d.base64),(l.audioWord==="google"||l.audioSentence==="google")&&await It(i,f,r,e);let g=!1,S=null;try{S=await i.addNote({deckName:l.deck||"LN Vocab",modelName:ge(l),fields:f,tags:We(l.tags),options:{allowDuplicate:!1,duplicateScope:"deck"}}),S&&n.createdNoteIds.push(S)}catch(y){if(/duplicate/i.test(y.message))g=!0;else throw y}let I=l.afterClean==="archive"?await At(i,s.cards):"";if(l.afterClean==="delete"){let y={modelName:o.modelName,deck:I||o.deck||"",fields:Object.fromEntries(Object.entries(o.fields).map(([B,gt])=>[B,gt.value])),tags:Array.isArray(o.tags)?[...o.tags]:[]};await i.deleteNotes([e]),n.originals.push({noteId:e,action:"delete",snapshot:y})}else{await i.addTags([e],"migaki");let y={noteId:e,cards:s.cards,deck:I,action:l.afterClean};l.afterClean==="archive"&&(await i.changeDeck(s.cards,l.archiveDeck||"LN Raw"),await i.suspend(s.cards)),n.originals.push(y)}t.status=g?"skipped":"done",t.msg=g?"Already in your deck; original tidied away":"",t.saved=Math.max(0,s.rawSize-JSON.stringify(f).length),a.previewCard=r,a.previewImageUrl=d?.url||null,a.previewNote=`${r.word} \xB7 added to ${l.deck}`,A()}async function ot(e){if(a.busy)return;if(!a.connected){h("Not connected to Anki.","error");return}if(!Mt())return;let t=[...e];if(!t.length){h("Nothing selected to clean.");return}let n=Math.max(1,Number(l.batchLimit)||20);if(t.length>n&&(h(`Batch limit is ${n}: cleaning the first ${n} of ${t.length}. The rest stay pending.`),t=t.slice(0,n)),l.showEstimate&&t.length>=4){let c=ue(t.length,l);if(!await Te({title:"Cost and token estimate",bodyHtml:`<p>About to process <b>${t.length}</b> card${t.length>1?"s":""} with <b>${p(c.model)}</b>${l.dryRun?" in <b>dry run</b> mode":""}.</p>
+        <table class="mini-table"><tr><td>Input tokens</td><td>\u2248 ${G(c.inputTokens)}</td></tr>
+        <tr><td>Output tokens</td><td>\u2248 ${G(c.outputTokens)}</td></tr>
+        <tr><td>Total tokens</td><td>\u2248 ${G(c.totalTokens)}</td></tr>
+        <tr><td>Estimated cost</td><td>\u2248 ${tt(c.cost)}</td></tr></table>
+        <p class="muted">Rough estimate only. Retries and long sentences can cost more.</p>`,okLabel:l.dryRun?"Run dry run":`Clean ${t.length}`}))return}a.busy=!0,a.total=t.length,a.done=0;let i={startedAt:Date.now(),createdNoteIds:[],originals:[],dryRun:!!l.dryRun};w("info",`Started ${l.dryRun?"dry run":"cleaning"} of ${t.length} card${t.length>1?"s":""} (${l.cleanScope} scope / manual selection).`),C();for(let c of t){let d={id:c,key:`${Date.now()}-${c}-${Math.random().toString(36).slice(2,6)}`,time:Date.now(),status:"working",word:"\u2026",reading:"",meaning:"",msg:"Reading the card\u2026",card:null,ms:0,saved:0},m=a.pendingItems.find(g=>g.id===c);m&&(d.word=m.word,d.reading=m.reading,d.meaning=m.meaning);let f=performance.now();try{await Et(c,d,i)}catch(g){d.status="error",d.msg=String(g.message||g)}d.ms=Math.round(performance.now()-f),a.rows.unshift(d),a.rows=a.rows.slice(0,100),$t(),d.status==="error"?w("error",`\u2717 ${d.word||"#"+c}: ${d.msg} (${d.ms} ms)`):d.status==="skipped"?w("warn",`\u21B7 ${d.word}: ${d.msg||"skipped"} (${d.ms} ms)`):d.status==="dry"?w("info",`\u25C7 ${d.word}: ${d.msg} (${d.ms} ms)`):w("ok",`\u2713 ${d.word}: added to ${l.deck} in ${d.ms} ms`),d.status!=="error"&&a.olderSelected.delete(c),a.done++,C()}if(a.busy=!1,!l.dryRun&&(i.createdNoteIds.length||i.originals.length)){a.lastBatch=i;try{localStorage.setItem("migaki.lastBatch",JSON.stringify(i))}catch{}}let o=a.rows.slice(0,t.length).filter(c=>c.status==="done").length,s=a.rows.slice(0,t.length).filter(c=>c.status==="error").length,r=a.rows.slice(0,t.length).filter(c=>c.status==="dry").length;w("info",`Batch finished: ${o} cleaned, ${s} error${s===1?"":"s"}, ${r} dry run, in ${Math.round((Date.now()-i.startedAt)/1e3)} s.`),l.dryRun?h(`Dry run finished for ${r} card${r===1?"":"s"} \u2014 Anki was not changed.`):St("Migaki finished",`${o} card${o===1?"":"s"} cleaned${s?`, ${s} error(s)`:""}.`),await N()}async function Ge(){let e=a.lastBatch;if(!e){h("No batch to undo.");return}if(a.busy||!await Te({title:"Undo last batch?",bodyHtml:`<p>This will delete <b>${e.createdNoteIds.length}</b> created card${e.createdNoteIds.length===1?"":"s"} and restore <b>${e.originals.length}</b> original card${e.originals.length===1?"":"s"}.</p>`,okLabel:"Undo batch",danger:!0}))return;a.busy=!0,C();let n=0,i=0;try{let o=Se(),s=(e.createdNoteIds||[]).filter(Boolean);s.length&&(await o.deleteNotes(s),i=s.length);for(let r of e.originals||[])if(r.action==="delete")r.snapshot&&(await o.addNote({deckName:r.snapshot.deck||"Default",modelName:r.snapshot.modelName,fields:r.snapshot.fields,tags:r.snapshot.tags||[]}),n++);else{let c=[r.noteId];try{await o.removeTags(c,"migaki")}catch{}r.action==="archive"&&r.cards?.length&&(r.deck&&await o.changeDeck(r.cards,r.deck),await o.unsuspend(r.cards)),n++}a.lastBatch=null;try{localStorage.removeItem("migaki.lastBatch")}catch{}w("ok",`Undo complete: deleted ${i} new card(s), restored ${n} original(s).`),h(`Undid last batch: removed ${i}, restored ${n}.`)}catch(o){w("error",`Undo failed: ${o.message||o}`),h(`Undo failed: ${o.message||o}`,"error")}a.busy=!1,await N()}async function ne(){if(!a.busy){if(!a.connected){h("Not connected to Anki.","error");return}if(!a.scopeIds.length){h("No pending cards in the current clean scope.");return}await ot(a.scopeIds)}}async function st(){if(a.busy)return;let e=[...a.olderSelected];if(!e.length){h("Tick some cards first.");return}await ot(e)}function rt(e){return{word:e.word,reading:e.reading,pos:"",meaning:e.meaning||"(no dictionary meaning)",sentences:[],emoji:"\u{1F4D8}"}}function A(){let e=u("preview-frame");if(!e)return;let t=a.previewCard||ke(),n=a.previewNight===null?Ne()==="dark":a.previewNight,i=a.previewImageUrl;!i&&l.imageType!=="none"&&(i=Z(t.emoji,t.word)),e.srcdoc=fe(l,t,i,a.previewSide,n);let o=u("preview-foot");if(o){let s=V(l),r=a.previewSide==="front"?s.front:s.back;o.textContent=`${a.previewNote||"Preview"} \xB7 ${n?"night":"light"} card`,e.dataset.tplHash=String(r.length+Y(l).length)}u("preview-night").textContent=n?"Night":"Light"}var Xe=null;function $e(){clearTimeout(Xe),Xe=setTimeout(A,60)}function Q(e,t,n){a.previewCard=e||ke(),a.previewImageUrl=t||null,a.previewNote=n||"Preview",A()}var Lt={inbox:"Inbox",cleaned:"Cleaned",older:"Older cards",style:"Card style",settings:"Settings"};function Rt(){let e=u("status");a.connected===null?e.innerHTML='<span class="dot"></span>Looking for Anki\u2026':a.connected?e.innerHTML='<span class="dot ok"></span>Connected to Anki':e.innerHTML=`<span class="dot bad"></span><span>Can't reach Anki. <button class="link-btn" data-action="retry">Try again</button></span>`}function dt(){u("badge-new").textContent=a.pendingNew.length,u("badge-older").textContent=a.pendingOlder.length,u("badge-cleaned").textContent=a.rows.length,u("pending-summary").innerHTML=a.connected?`<span class="sum-new">${a.pendingNew.length} new</span> \xB7 <span class="sum-old">${a.pendingOlder.length} older</span>`:"";let e=u("busy-indicator");e&&(e.hidden=!a.busy),a.busy&&(e.textContent=`Cleaning ${Math.min(a.done+1,a.total)} / ${a.total}`)}function C(){L(),Rt(),dt(),u("view-title").textContent=Lt[a.view]||"Migaki",document.querySelectorAll(".nav-item").forEach(e=>e.classList.toggle("active",e.dataset.view===a.view)),R(),xe(),A()}function R(){let e=u("view");e&&(a.view==="inbox"?Pt(e):a.view==="older"?lt(e):a.view==="cleaned"?ct(e):a.view==="style"?Ie(e):W(e),dt())}function O(e){a.view=e,a.kbdId=null,C()}function Bt(){let e='cards of type "'+(l.sourceType||"\u2014")+'" not tagged migaki';switch(l.cleanScope){case"recent":return`added in the last ${Number(l.scopeDays)||7} day(s)`;case"deck":return l.scopeDeck?`in deck "${l.scopeDeck}"`:"in deck (no deck set)";case"tag":return l.scopeTag?`with tag "${l.scopeTag}"`:"with tag (no tag set)";case"all":return"all pending cards";default:return`added after your start point (${z(l.startedAt)})`}}function jt(e){if(!l.showEstimate||!e)return"";let t=ue(e,l);return`Estimated for ${e} card${e>1?"s":""}: \u2248 ${G(t.totalTokens)} tokens \xB7 \u2248 ${tt(t.cost)} (${p(t.model)})`}function Pt(e){let t=a.pendingNew.length,n=a.pendingOlder.length,i=a.scopeIds.length,o=new Map(a.pendingItems.map(g=>[g.id,g])),s=a.scopeIds.map(g=>o.get(g)).filter(Boolean),r=l.dryRun?'<span class="pill warn">DRY RUN \u2014 Anki will not be changed</span>':"",c=l.reviewMode?'<span class="pill">Review before saving</span>':"",d=p(K(l)),m="";a.busy&&(m=`<div class="run-box"><div class="run-top"><b>${l.dryRun?"Dry running":"Cleaning"} ${Math.min(a.done+1,a.total)} of ${a.total}</b><span class="muted">Keep Migaki open until it finishes.</span></div>
+      <div class="bar"><i style="width:${a.total?a.done/a.total*100:0}%"></i></div></div>`);let f=s.slice(0,300).map(g=>`<tr data-kbd-id="p-${g.id}" data-pending-id="${g.id}" class="clickable${a.kbdId==="p-"+g.id?" kbd-focus":""}">
+      <td class="word-cell">${p(g.word)}</td><td class="reading-cell">${p(g.reading)}</td>
+      <td class="meaning-cell">${p(g.meaning)}</td><td class="time-cell">${g.added?z(g.added):"\u2014"}</td>
+    </tr>`).join("");e.innerHTML=`
+    <div class="hero panel">
+      <div class="hero-top">
+        <div><h2 class="big">${t} new \xB7 ${n} older pending</h2>
+          <p class="muted">Scope: ${p(Bt())}. Each clean card keeps only the word and meaning; Claude writes example sentence(s) at ${d}.</p></div>
+        <div class="pills">${r}${c}</div>
+      </div>
+      <div class="stat-row">
+        <div class="stat"><b id="count-new">${t}</b><span>new pending</span></div>
+        <div class="stat"><b id="count-older">${n}</b><span>older pending</span></div>
+        <div class="stat accent"><b id="count-scope">${i}</b><span>in clean scope</span></div>
+      </div>
+      <div class="actions">
+        <button class="primary" id="clean" ${a.busy||!i||!a.connected?"disabled":""}>${l.dryRun?"Dry run":"Clean"} ${i} card${i===1?"":"s"}</button>
+        ${n?`<button class="ghost" data-nav="older">Review older cards (${n})</button>`:""}
+        <span class="shortcut-hint">Ctrl+Enter</span>
+      </div>
+      <div class="estimate" id="estimate-line">${jt(i)}</div>
+      ${m}
+    </div>
+    <div class="panel flush">
+      <div class="panel-head"><b>Pending in scope</b><span class="muted">${s.length?`${s.length} card(s)`:"Nothing to clean here"}</span></div>
+      ${s.length?`<table class="table"><thead><tr><th>Word</th><th>Reading</th><th>Meaning</th><th>Added</th></tr></thead><tbody>${f}</tbody></table>`:`<div class="empty">${a.connected?"No pending cards in this scope. Mine a word with Yomitan and it will appear here.":"Waiting for Anki\u2026"}</div>`}
+    </div>`}function Dt(){a.connected=null,C(),N()}function Me(){let e=a.olderSearch.trim().toLowerCase(),t=a.pendingItems.filter(o=>e?`${o.word} ${o.reading} ${o.meaning} ${o.meanings.join(" ")} ${o.id}`.toLowerCase().includes(e):!0),{key:n,dir:i}=a.olderSort;return t=[...t].sort((o,s)=>{if(n==="added")return((o.added||0)-(s.added||0))*i;if(n==="type")return((J(o)?1:0)-(J(s)?1:0))*i;let r=String(o[n]||""),c=String(s[n]||"");return r.localeCompare(c,"ja")*i}),t}function Ot(e){return J(e)?'<span class="badge-pill new">new</span>':'<span class="badge-pill old">older</span>'}function lt(e){let t=n=>a.olderSort.key===n?a.olderSort.dir>0?" \u25B2":" \u25BC":"";e.innerHTML=`
+    <div class="panel flush">
+      <div class="panel-head wrap-head">
+        <div><b>Older cards</b> <span class="muted">Every pending card you haven't cleaned yet. Nothing here is touched unless you select it.</span></div>
+        <div class="toolbar">
+          <input id="older-search" class="search" type="search" placeholder="Search word, reading, meaning\u2026" value="${p(a.olderSearch)}">
+          <button class="ghost" id="older-select-all">Select all</button>
+          <button class="primary" id="clean-selected" ${a.busy||!a.olderSelected.size||!a.connected?"disabled":""}>Clean selected (${a.olderSelected.size})</button>
+        </div>
+      </div>
+      <div class="selection-row"><span class="muted" id="older-selected-info">${a.olderSelected.size} selected \xB7 ${a.pendingNew.length} new \xB7 ${a.pendingOlder.length} older</span><span class="shortcut-hint">Ctrl+Enter cleans selected</span></div>
+      <table class="table" id="older-table">
+        <thead><tr>
+          <th class="col-check"><input type="checkbox" id="older-check-all" title="Select all visible"></th>
+          <th class="sortable" data-sort-key="word">Word${t("word")}</th>
+          <th class="sortable" data-sort-key="reading">Reading${t("reading")}</th>
+          <th class="sortable" data-sort-key="meaning">Meaning${t("meaning")}</th>
+          <th class="sortable" data-sort-key="added">Added${t("added")}</th>
+          <th class="sortable" data-sort-key="type">Type${t("type")}</th>
+        </tr></thead>
+        <tbody id="older-body"></tbody>
+      </table>
+    </div>`,F()}function F(){let e=u("older-body");if(!e)return;let t=Me();e.innerHTML=t.map(r=>`<tr data-kbd-id="p-${r.id}" data-pending-id="${r.id}" class="clickable${a.kbdId==="p-"+r.id?" kbd-focus":""}">
+      <td class="col-check"><input type="checkbox" class="older-check" data-id="${r.id}" ${a.olderSelected.has(r.id)?"checked":""}></td>
+      <td class="word-cell">${p(r.word)}</td><td class="reading-cell">${p(r.reading)}</td>
+      <td class="meaning-cell">${p(r.meaning)}</td>
+      <td class="time-cell">${r.added?z(r.added):"\u2014"}</td>
+      <td>${Ot(r)}</td>
+    </tr>`).join("")||`<tr><td colspan="6"><div class="empty">${a.pendingItems.length?"No cards match your search.":a.connected?"No pending cards. Everything is cleaned.":"Waiting for Anki\u2026"}</div></td></tr>`;let n=u("older-check-all");if(n){let r=t.map(d=>d.id),c=r.filter(d=>a.olderSelected.has(d));n.checked=r.length>0&&c.length===r.length,n.indeterminate=c.length>0&&c.length<r.length}let i=u("older-select-all");if(i){let r=t.map(d=>d.id),c=r.length>0&&r.every(d=>a.olderSelected.has(d));i.textContent=c?"Clear selection":"Select all"}let o=u("clean-selected");o&&(o.textContent=`Clean selected (${a.olderSelected.size})`,o.disabled=a.busy||!a.olderSelected.size||!a.connected);let s=u("older-selected-info");s&&(s.textContent=`${a.olderSelected.size} selected \xB7 ${a.pendingNew.length} new \xB7 ${a.pendingOlder.length} older`)}function Wt(e){a.olderSort.key===e?a.olderSort.dir*=-1:a.olderSort={key:e,dir:1},lt(u("view"))}function Ae(e){return{done:"Cleaned",skipped:"Skipped",error:"Error",dry:"Dry run",working:"Working"}[e]||e}function ct(e){let{key:t,dir:n}=a.cleanedSort,i=[...a.rows].sort((c,d)=>t==="time"?((c.time||0)-(d.time||0))*n:t==="ms"?((c.ms||0)-(d.ms||0))*n:t==="status"?String(c.status).localeCompare(String(d.status))*n:String(c[t]||"").localeCompare(String(d[t]||""),"ja")*n),o=c=>t===c?n>0?" \u25B2":" \u25BC":"",s=a.lastBatch,r=`<button class="ghost" id="undo-batch" ${a.busy||!s?"disabled":""}>Undo last batch${s?` (${s.createdNoteIds.length} created / ${s.originals.length} originals)`:""}</button>`;e.innerHTML=`
+    <div class="panel flush">
+      <div class="panel-head wrap-head">
+        <div><b>Cleaned cards</b> <span class="muted">Results from this and recent runs. Click a row to preview it.</span></div>
+        <div class="toolbar">${r}</div>
+      </div>
+      <table class="table" id="cleaned-table">
+        <thead><tr>
+          <th class="sortable" data-cleaned-sort="status">Status${o("status")}</th>
+          <th class="sortable" data-cleaned-sort="word">Word${o("word")}</th>
+          <th>Reading</th>
+          <th class="sortable" data-cleaned-sort="meaning">Meaning${o("meaning")}</th>
+          <th class="sortable" data-cleaned-sort="time">Time${o("time")}</th>
+          <th class="sortable" data-cleaned-sort="ms">Took${o("ms")}</th>
+          <th>Detail</th>
+        </tr></thead>
+        <tbody>${i.map(c=>`<tr data-kbd-id="r-${p(c.key)}" data-row-key="${p(c.key)}" class="clickable${a.kbdId==="r-"+c.key?" kbd-focus":""}">
+            <td><span class="status-pill ${c.status}">${Ae(c.status)}</span></td>
+            <td class="word-cell">${p(c.word||"")}</td><td class="reading-cell">${p(c.reading||"")}</td>
+            <td class="meaning-cell">${p(c.meaning||"")}</td><td class="time-cell">${nt(c.time)}</td>
+            <td class="time-cell">${c.ms?c.ms+" ms":"\u2014"}</td>
+            <td class="detail-cell">${p(c.msg||(c.saved?`${kt(c.saved)} chars cut`:""))}</td>
+          </tr>`).join("")||'<tr><td colspan="7"><div class="empty">Nothing cleaned yet. Clean cards from the Inbox or Older cards screen.</div></td></tr>'}</tbody>
+      </table>
+    </div>`}function zt(e,t){return e.map(([n,i])=>`<option value="${p(n)}"${String(n)===String(t)?" selected":""}>${p(i)}</option>`).join("")}function b(e,t,n={}){return`<label class="field${n.wide?" wide":""}"><span>${t}</span><input type="${n.type||"text"}" name="${e}" value="${p(l[e]??"")}"${n.attrs||""}></label>`}function k(e,t,n,i,o=1){return`<label class="field"><span>${t}</span><input type="number" name="${e}" value="${p(l[e]??"")}" min="${n}" max="${i}" step="${o}"></label>`}function $(e,t,n){return`<label class="field"><span>${t}</span><select name="${e}">${zt(n,l[e])}</select></label>`}function M(e,t){return`<label class="check"><input type="checkbox" name="${e}"${l[e]?" checked":""}><span>${t}</span></label>`}function v(e,t){return`<label class="field color-field"><span>${t}</span><input type="color" name="${e}" value="${p(l[e]||"#000000")}"></label>`}function Qe(e,t,n,i=4,o=""){return`<label class="field wide"><span>${t}${o?` <small class="muted">${o}</small>`:""}</span><textarea name="${e}" rows="${i}">${p(n)}</textarea></label>`}function Ie(e){let t=Object.entries(D).map(([n,i])=>[n,i.label]);e.innerHTML=`
+    <div class="page-head"><div><h2>Card style</h2><p class="muted">Changes save automatically and update the live preview. Templates and CSS are applied to Anki the next time Migaki cleans a card.</p></div></div>
+    <div class="panel">
+      <div class="section-title">Preset & colours</div>
+      <div class="grid3">
+        ${$("cardTheme","Card colour preset",t)}
+        <div class="field"><span>Cards</span><div class="theme-swatches">${Object.entries(D).filter(([n])=>n!=="custom").map(([n,i])=>`<button type="button" class="swatch${l.cardTheme===n?" active":""}" data-action="set-theme" data-theme="${n}" title="${p(i.label)}" style="background:linear-gradient(135deg,${i.light.card},${i.light.accent})"></button>`).join("")}</div></div>
+      </div>
+      <p class="muted small">Custom colours below are used when the preset is <b>Custom colours</b>.</p>
+      <div class="color-grid">
+        <div><div class="sub-title">Light mode</div><div class="grid3">
+          ${v("lightBg","Background 1")}${v("lightBg2","Background 2")}${v("lightCard","Card")}
+          ${v("lightText","Text")}${v("lightAccent","Word / accent")}${v("lightMeaning","Meaning")}${v("lightSentence","Sentence")}
+        </div></div>
+        <div><div class="sub-title">Night mode</div><div class="grid3">
+          ${v("nightBg","Background 1")}${v("nightBg2","Background 2")}${v("nightCard","Card")}
+          ${v("nightText","Text")}${v("nightAccent","Word / accent")}${v("nightMeaning","Meaning")}${v("nightSentence","Sentence")}
+        </div></div>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="section-title">Typography & shape</div>
+      <div class="grid3">
+        ${$("fontBody","Body font",[["sans","Sans"],["serif","Serif"],["custom","Installed font\u2026"]])}
+        ${b("fontBodyCustom","Installed body font name",{attrs:' list="font-list" placeholder="e.g. Yu Gothic UI"'})}
+        ${$("fontWord","Word font",[["serif","Serif"],["sans","Sans"],["custom","Installed font\u2026"]])}
+        ${b("fontWordCustom","Installed word font name",{attrs:' list="font-list" placeholder="e.g. Yu Mincho"'})}
+        <div class="field"><span>Installed fonts</span><button type="button" class="ghost" data-action="load-fonts">Load installed fonts</button></div>
+        ${k("wordSize","Word size (px)",20,110)}
+        ${k("meaningSize","Meaning size (px)",12,60)}
+        ${k("sentenceSize","Sentence size (px)",12,60)}
+        ${k("cornerRadius","Rounded corners (px)",0,60)}
+        <div class="field"><span>Shadow</span>${M("shadow","Show card shadow")}</div>
+      </div>
+      <datalist id="font-list"></datalist>
+    </div>
+    <div class="panel">
+      <div class="section-title">Highlight & furigana</div>
+      <div class="grid3">
+        ${$("highlightStyle","Target word highlight",[["marker","Marker highlight"],["underline","Underline"],["color","Colour only"],["none","Bold only"]])}
+        ${k("furiganaSize","Furigana size (%)",25,140)}
+        ${v("furiganaColorLight","Furigana colour (light)")}
+        ${v("furiganaColorNight","Furigana colour (night)")}
+      </div>
+    </div>`}function _t(){return`<table class="toggle-table"><thead><tr><th>Element</th><th>Front</th><th>Back</th></tr></thead><tbody>${[["Word","frontWord","backWord"],["Reading / furigana","frontReading","backReading"],["Part of speech","frontPos","backPos"],["Meaning","frontMeaning","backMeaning"],["Example sentence","frontSentence","backSentence"],["Translation","frontTranslation","backTranslation"],["Image","frontImage","backImage"],["Audio","frontAudio","backAudio"]].map(([t,n,i])=>`<tr><td>${t}</td><td><input type="checkbox" name="${n}"${l[n]?" checked":""}></td><td><input type="checkbox" name="${i}"${l[i]?" checked":""}></td></tr>`).join("")}</tbody></table>`}function W(e){let t=[["connection","Connection & scope"],["content","Content"],["ai","AI"],["audio","Audio"],["behaviour","Behaviour"],["safety","Safety & data"]],n="",i=a.settingsTab;if(i==="connection")n=`
+      <div class="section-title">Anki & Claude connection</div>
+      <div class="grid2">
+        ${b("apiKey","Claude API key",{type:"password",attrs:' autocomplete="off" placeholder="sk-ant-\u2026"'})}
+        ${b("apiBase","Claude API address",{attrs:' placeholder="https://api.anthropic.com"'})}
+        ${b("ankiUrl","AnkiConnect address",{attrs:' inputmode="url" placeholder="http://127.0.0.1:8765"'})}
+        ${b("sourceType","Yomitan card type to clean",{attrs:' placeholder="yomitan sentence minned cards"'})}
+      </div>
+      <div class="section-title">Clean scope</div>
+      <div class="grid2">
+        ${$("cleanScope","Clean scope",[["new","Only new cards (added after start point)"],["recent","Cards added in the last N days"],["deck","A specific deck"],["tag","A specific tag"],["all","All pending cards"]])}
+        ${l.cleanScope==="recent"?k("scopeDays","Last N days",1,3650):""}
+        ${l.cleanScope==="deck"?b("scopeDeck","Deck name",{attrs:' placeholder="e.g. LN"'}):""}
+        ${l.cleanScope==="tag"?b("scopeTag","Tag name",{attrs:' placeholder="e.g. NHK"'}):""}
+      </div>
+      <div class="start-box">
+        <div><b>Start point</b><span class="muted">${l.startedAt?z(l.startedAt):"Will be saved when Migaki first connects to Anki."}</span></div>
+        <button type="button" class="ghost" data-action="reset-start">Reset start point to now</button>
+      </div>
+      <div class="section-title">Where clean cards go</div>
+      <div class="grid3">
+        ${b("deck","Clean cards deck",{attrs:' placeholder="LN Vocab"'})}
+        ${$("afterClean","What happens to the original card",[["archive","Move to Raw deck and suspend"],["delete","Delete"],["keep","Keep where it is"]])}
+        ${b("archiveDeck","Raw deck name",{attrs:' placeholder="LN Raw"'})}
+      </div>`;else if(i==="content")n=`
+      <div class="section-title">Level & card identity</div>
+      <div class="grid3">
+        ${$("levelMode","My level",[["N5","N5"],["N4","N4"],["N3","N3"],["N2","N2"],["N1","N1"],["custom","Custom\u2026"]])}
+        ${l.levelMode==="custom"?b("levelCustom","Custom level text",{attrs:' placeholder="e.g. beginner / JLPT N4.5"'}):""}
+        ${b("cardTypeName","Card type name",{attrs:' placeholder="Migaki Vocab"'})}
+        ${b("chipText","Chip text on card",{attrs:' placeholder="blank (default)"'})}
+      </div>
+      <p class="muted small">"My level" controls the difficulty of Claude's example sentences and furigana. Chip text is the small badge on the card; leave it blank for no chip.</p>
+      <div class="section-title">Card content options</div>
+      <div class="grid3">
+        ${b("meaningLanguage","Meaning language",{attrs:' list="lang-list" placeholder="English"'})}
+        ${k("maxSenses","Maximum meaning senses",1,8)}
+        ${$("sentenceLength","Sentence length",[["short","Short (8\u201315 chars)"],["medium","Medium (15\u201330 chars)"],["long","Long (25\u201345 chars)"]])}
+        ${k("sentenceCount","Example sentences",1,3)}
+        ${$("furiganaMode","Furigana",[["all","On all kanji"],["level","Only kanji above my level"]])}
+        ${$("imageType","Image type",[["emoji","Emoji illustration"],["none","None"],["custom","My own style"]])}
+        ${l.imageType==="custom"?b("imageStyle","Picture style instructions",{attrs:' placeholder="e.g. anime-style watercolour scene"'}):""}
+        ${b("tags","Tag names (comma separated)",{attrs:' placeholder="migaki"'})}
+      </div>
+      <datalist id="lang-list"><option value="English"><option value="Japanese"><option value="Chinese"><option value="Korean"><option value="Spanish"><option value="French"><option value="German"></datalist>
+      <div class="section-title">Front & back layout</div>
+      <p class="muted small">Tick what appears on the front (before "Show answer") and on the back (after "Show answer"). Reading on the back shows furigana on the word and sentence; on the front it shows the plain reading.</p>
+      ${_t()}`;else if(i==="ai")n=`
+      <div class="section-title">Claude</div>
+      <div class="grid3">
+        ${$("model","Model",[["claude-sonnet-5-5","Claude Sonnet 5.5 (most accurate furigana)"],["claude-haiku-5-5","Claude Haiku 5.5 (faster, cheaper)"],["custom","Custom model ID\u2026"]])}
+        ${l.model==="custom"?b("customModel","Custom model ID",{attrs:' placeholder="claude-\u2026"'}):""}
+        ${k("temperature","Temperature",0,1,.05)}
+        ${k("retries","Retry count on errors / bad cards",0,6)}
+        ${k("batchLimit","Batch size limit",1,500)}
+        <div class="field"><span>Estimate</span>${M("showEstimate","Show cost & token estimate before big batches")}</div>
+      </div>
+      ${Qe("systemPrompt","System prompt",l.systemPrompt||le,14,"editable \u2014 placeholders like {level}, {meaningLanguage}, {maxSenses}, {sentenceCount}, {lengthHint}, {furiganaRule}, {pictureRule} are filled in automatically")}
+      <div class="actions-inline"><button type="button" class="ghost" data-action="reset-prompt">Reset prompt to default</button></div>
+      ${Qe("extraInstructions","Extra instructions",l.extraInstructions||"",3,"for example: use anime-style sentences, keep sentences about school life")}`;else if(i==="audio"){let o=[["anki","Anki's built-in Japanese voice"],["google","Google Cloud TTS audio file"],["none","No audio"]];n=`
+      <div class="section-title">Audio</div>
+      <div class="grid2">
+        ${$("audioWord","Word audio",o)}
+        ${$("audioSentence","Sentence audio",o)}
+      </div>
+      <p class="muted small">Anki's built-in voice uses <code>{{tts ja_JP:\u2026}}</code> and needs a Japanese voice on the device. Google Cloud TTS saves real mp3 files into the note.</p>
+      <div class="section-title">Google Cloud Text-to-Speech (only when Google is selected)</div>
+      <div class="grid3">
+        ${b("googleKey","Google Cloud TTS key",{type:"password",attrs:' autocomplete="off"'})}
+        ${b("googleVoice","Voice",{attrs:' list="voice-list" placeholder="ja-JP-Neural2-B"'})}
+        ${k("googleSpeed","Speaking speed",.5,2,.05)}
+      </div>
+      <datalist id="voice-list"><option value="ja-JP-Neural2-B"><option value="ja-JP-Neural2-C"><option value="ja-JP-Neural2-D"><option value="ja-JP-Wavenet-A"><option value="ja-JP-Standard-A"></datalist>`}else if(i==="behaviour")n=`
+      <div class="section-title">Behaviour</div>
+      <div class="grid2">
+        <div class="field"><span>Auto-clean</span>${M("auto","Clean new cards automatically while Migaki is open")}</div>
+        ${k("autoInterval","Auto-clean interval (seconds)",5,3600)}
+        <div class="field"><span>Startup</span>${M("runOnStartup","Launch Migaki when Windows starts (and check for new cards at startup)")}</div>
+        <div class="field"><span>Window</span>${M("minimizeToTray","Minimise to tray on Windows instead of closing")}</div>
+        <div class="field"><span>Alerts</span>${M("notifications","Show system notifications when a batch finishes")}</div>
+      </div>
+      <div class="section-title">Appearance</div>
+      <div class="grid3">
+        ${$("theme","App theme",[["system","Follow system"],["light","Light"],["dark","Dark"]])}
+      </div>`;else{let o=a.lastBatch;n=`
+      <div class="section-title">Safety</div>
+      <div class="grid2">
+        <div class="field"><span>Review</span>${M("reviewMode","Review before saving \u2014 edit AI cards, Approve / Regenerate / Skip")}</div>
+        <div class="field"><span>Dry run</span>${M("dryRun","Dry run \u2014 show what would happen without changing Anki")}</div>
+      </div>
+      <div class="section-title">Undo</div>
+      <div class="start-box">
+        <div><b>Last batch</b><span class="muted">${o?`${o.createdNoteIds.length} created card(s), ${o.originals.length} original(s) at ${z(o.startedAt)}`:"No batch to undo yet."}</span></div>
+        <button type="button" class="ghost" id="undo-batch-settings" data-action="undo-batch" ${!o||a.busy?"disabled":""}>Undo last batch</button>
+      </div>
+      <div class="section-title">Settings file</div>
+      <p class="muted small">Import or export all settings as a JSON file. API keys are included, so keep the file private.</p>
+      <div class="toolbar">
+        <button type="button" class="ghost" data-action="import-settings">Import JSON\u2026</button>
+        <button type="button" class="ghost" data-action="export-settings">Export JSON</button>
+      </div>`}e.innerHTML=`
+    <div class="page-head">
+      <div><h2>Settings</h2><p class="muted">Changes are saved automatically on this device.</p></div>
+      <div class="page-actions">
+        <button type="button" class="ghost" data-action="import-settings">Import JSON</button>
+        <button type="button" class="ghost" data-action="export-settings">Export JSON</button>
+      </div>
+    </div>
+    <div class="tabs">${t.map(([o,s])=>`<button type="button" class="tab${i===o?" active":""}" data-action="settings-tab" data-tab="${o}">${s}</button>`).join("")}</div>
+    <div class="panel settings-panel">${n}</div>
+    <div class="panel danger-zone">
+      <div><b>Restore defaults</b><span class="muted">Reset every setting on this device to the original values.</span></div>
+      <button type="button" class="danger" data-action="restore-defaults">Restore defaults</button>
+    </div>`}var Ze=new Set(["ankiUrl","apiKey","apiBase","sourceType","cleanScope","scopeDays","scopeDeck","scopeTag","startedAt"]),Jt=new Set(["cleanScope","levelMode","model","imageType","cardTheme","fontBody","fontWord"]);function Ft(e){if(e.type==="checkbox")return e.checked;if(e.type==="number"||e.type==="range"){let t=Number(e.value);return Number.isFinite(t)?t:0}return e.value}function ut(e){let t=e.target;!t||!t.name||!(t.name in x)||(l[t.name]=Ft(t),T(),a.setupDone=!1,t.name==="theme"&&L(),(t.name==="minimizeToTray"||t.name==="runOnStartup")&&te(),$e(),Ze.has(t.name)&&Ye(),e.type==="change"&&Jt.has(t.name)&&(a.view==="settings"?W(u("view")):a.view==="style"&&Ie(u("view"))),a.view==="inbox"&&(Ze.has(t.name)||t.name==="showEstimate"||t.name==="dryRun"||t.name==="reviewMode")&&Ye())}function Ht(){let e=new Blob([JSON.stringify(l,null,2)],{type:"application/json"}),t=document.createElement("a");t.href=URL.createObjectURL(e),t.download="migaki-settings.json",document.body.appendChild(t),t.click(),t.remove(),setTimeout(()=>URL.revokeObjectURL(t.href),1500),h("Settings exported as migaki-settings.json")}async function Ut(e){try{let t=await e.text(),n=JSON.parse(t);if(!n||typeof n!="object"||Array.isArray(n))throw new Error("Not a settings JSON file");l={...x,...n},T(),a.setupDone=!1,L(),ee(),te(),h("Settings imported."),w("info","Settings imported from file."),C(),await N()}catch(t){h(`Import failed: ${t.message||t}`,"error")}}async function Kt(){await Te({title:"Restore defaults?",bodyHtml:"<p>All settings on this device \u2014 including API keys, card style and behaviour options \u2014 will be reset to their default values.</p>",okLabel:"Restore defaults",danger:!0})&&(l={...x},T(),a.setupDone=!1,L(),ee(),te(),h("Settings restored to defaults."),w("info","Settings restored to defaults."),C(),await N())}async function qt(){try{if(!window.queryLocalFonts){h("Installed font listing is not available in this build. Type the font name manually.");return}let e=await window.queryLocalFonts(),t=[...new Set(e.map(i=>i.family))].sort(),n=u("font-list");n||(n=document.createElement("datalist"),n.id="font-list",document.body.appendChild(n)),n.innerHTML=t.map(i=>`<option value="${p(i)}">`).join(""),h(`Loaded ${t.length} installed font families.`)}catch(e){h(`Could not load installed fonts: ${e.message||e}`,"error")}}document.addEventListener("click",async e=>{let t=e.target.closest("[data-view]");if(t){O(t.dataset.view);return}let n=e.target.closest("[data-nav]");if(n){O(n.dataset.nav);return}let i=e.target.closest("[data-action]");if(i){let d=i.dataset.action;d==="retry"?Dt():d==="settings-tab"?(a.settingsTab=i.dataset.tab,W(u("view"))):d==="reset-start"?(l.startedAt=Date.now(),T(),a.setupDone=!1,h("Start point reset to now."),w("info","Start point reset to now."),W(u("view")),await N()):d==="reset-prompt"?(l.systemPrompt="",T(),W(u("view")),h("System prompt reset to default.")):d==="export-settings"?Ht():d==="import-settings"?u("import-file").click():d==="restore-defaults"?await Kt():d==="load-fonts"?await qt():d==="undo-batch"?await Ge():d==="set-theme"&&(l.cardTheme=i.dataset.theme,T(),a.setupDone=!1,Ie(u("view")),$e());return}let o=e.target.closest("button");if(o){if(o.id==="open-settings"){O("settings");return}if(o.id==="clean"){ne();return}if(o.id==="older-select-all"){let m=Me().map(g=>g.id);m.length>0&&m.every(g=>a.olderSelected.has(g))?m.forEach(g=>a.olderSelected.delete(g)):m.forEach(g=>a.olderSelected.add(g)),F();return}if(o.id==="clean-selected"){st();return}if(o.id==="undo-batch"){Ge();return}if(o.id==="theme-toggle"){let d=["light","dark","system"];l.theme=d[(d.indexOf(l.theme)+1)%d.length],T(),L(),$e(),h(`App theme: ${l.theme}`),(a.view==="settings"||a.view==="style")&&R();return}if(o.id==="clear-log"){a.log=[],xe();return}if(o.id==="toggle-log"){a.logOpen=!a.logOpen,u("logpanel").classList.toggle("collapsed",!a.logOpen),o.textContent=a.logOpen?"Hide":"Show";return}if(o.dataset.side){a.previewSide=o.dataset.side,document.querySelectorAll("#preview-tabs button").forEach(d=>d.classList.toggle("active",d.dataset.side===a.previewSide)),A();return}if(o.id==="preview-night"){let d=a.previewNight===null?Ne()==="dark":a.previewNight;a.previewNight=!d,A();return}return}if(e.target.closest("#preview-tabs"))return;let s=e.target.closest("th[data-sort-key]");if(s){Wt(s.dataset.sortKey);return}let r=e.target.closest("th[data-cleaned-sort]");if(r){let d=r.dataset.cleanedSort;a.cleanedSort.key===d?a.cleanedSort.dir*=-1:a.cleanedSort={key:d,dir:d==="time"||d==="ms"?-1:1},ct(u("view"));return}let c=e.target.closest("tr[data-kbd-id]");if(c&&!e.target.closest("input,button,a,label")){if(a.kbdId=c.dataset.kbdId,document.querySelectorAll("tr.kbd-focus").forEach(d=>d.classList.remove("kbd-focus")),c.classList.add("kbd-focus"),c.dataset.pendingId){let d=Number(c.dataset.pendingId),m=a.pendingItems.find(f=>f.id===d);m&&Q(rt(m),null,`Pending \xB7 ${m.word}`)}else if(c.dataset.rowKey){let d=a.rows.find(m=>m.key===c.dataset.rowKey);d?.card&&Q(d.card,l.imageType!=="none"?Z(d.card.emoji,d.card.word):null,`${d.word} \xB7 ${Ae(d.status)}`)}}});document.addEventListener("change",e=>{let t=e.target;if(t.id==="import-file"){let n=t.files?.[0];n&&Ut(n).finally(()=>{t.value=""});return}if(t.id==="older-check-all"){Me().forEach(i=>{t.checked?a.olderSelected.add(i.id):a.olderSelected.delete(i.id)}),F();return}if(t.classList?.contains("older-check")){let n=Number(t.dataset.id);t.checked?a.olderSelected.add(n):a.olderSelected.delete(n),F();return}t.name&&t.name in x&&ut(e)});document.addEventListener("input",e=>{let t=e.target;if(t.id==="older-search"){a.olderSearch=t.value,F();return}t.name&&t.name in x&&ut(e)});var H=null;document.addEventListener("pointerdown",e=>{let t=e.target.closest(".resizer");t&&(H=t.dataset.resize,document.body.classList.add("resizing"),t.setPointerCapture?.(e.pointerId))});document.addEventListener("pointermove",e=>{if(!H)return;let t=window.innerWidth;H==="sidebar"?l.sidebarWidth=Math.max(160,Math.min(360,e.clientX)):l.previewWidth=Math.max(260,Math.min(Math.min(640,t-500),t-e.clientX)),ee()});document.addEventListener("pointerup",()=>{H&&(H=null,document.body.classList.remove("resizing"),T())});function ve(){return["review-dialog","confirm-dialog"].some(e=>u(e)?.open)}function et(e){let t=[...document.querySelectorAll("#view tr[data-kbd-id]")];if(!t.length)return;let n=t.findIndex(o=>o.dataset.kbdId===a.kbdId);n===-1&&(n=e>0?-1:0),n=Math.max(0,Math.min(t.length-1,n+e));let i=t[n];if(a.kbdId=i.dataset.kbdId,document.querySelectorAll("tr.kbd-focus").forEach(o=>o.classList.remove("kbd-focus")),i.classList.add("kbd-focus"),i.scrollIntoView({block:"nearest"}),i.dataset.pendingId){let o=a.pendingItems.find(s=>s.id===Number(i.dataset.pendingId));o&&Q(rt(o),null,`Pending \xB7 ${o.word}`)}else if(i.dataset.rowKey){let o=a.rows.find(s=>s.key===i.dataset.rowKey);o?.card&&Q(o.card,l.imageType!=="none"?Z(o.card.emoji,o.card.word):null,`${o.word} \xB7 ${Ae(o.status)}`)}}document.addEventListener("keydown",e=>{let t=e.target,n=t&&(["INPUT","TEXTAREA","SELECT"].includes(t.tagName)||t.isContentEditable);if(e.key===","&&(e.ctrlKey||e.metaKey)){e.preventDefault(),ve()||O("settings");return}if(e.key==="Enter"&&(e.ctrlKey||e.metaKey)){if(ve()||(e.preventDefault(),a.busy))return;a.view==="older"&&a.olderSelected.size?st():(a.view==="inbox"||a.view==="older"||a.view==="cleaned")&&ne();return}n||ve()||(e.key==="ArrowDown"?(e.preventDefault(),et(1)):e.key==="ArrowUp"&&(e.preventDefault(),et(-1)))});u("version").textContent="0.2.0";u("pos-list").innerHTML=de.map(e=>`<option value="${p(e)}">`).join("");L();ee();te();C();N().then(()=>{l.auto&&l.apiKey&&a.connected&&!a.busy&&a.scopeIds.length&&ne()});setInterval(async()=>{if(a.busy)return;a.autoTick=(a.autoTick||0)+1;let e=Math.max(5,Number(l.autoInterval)||20);a.autoTick<e||(a.autoTick=0,await N(),l.auto&&l.apiKey&&a.connected&&!a.busy&&a.scopeIds.length&&ne())},1e3);})();
