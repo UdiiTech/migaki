@@ -1,0 +1,7 @@
+{
+  "appId": "com.udiitech.migaki",
+  "appName": "Migaki",
+  "webDir": "www",
+  "server": { "cleartext": true, "androidScheme": "https" },
+  "plugins": { "CapacitorHttp": { "enabled": true } }
+}
